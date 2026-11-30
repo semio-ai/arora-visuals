@@ -37,6 +37,8 @@ pub(crate) fn find(json: &Value, bin: Option<&[u8]>) -> Vec<ZeroColours> {
         bin: bin.unwrap_or(&[]),
     };
     let mut found = Vec::new();
+    // An accessor shared by several primitives is read once.
+    let mut zero: std::collections::HashMap<u64, bool> = Default::default();
     for (mesh, fields) in meshes.iter().enumerate() {
         let primitives = fields.get("primitives").and_then(Value::as_array);
         for (primitive, prim) in primitives.into_iter().flatten().enumerate() {
@@ -49,7 +51,10 @@ pub(crate) fn find(json: &Value, bin: Option<&[u8]>) -> Vec<ZeroColours> {
             let Some(accessor) = prim.pointer("/attributes/COLOR_0").and_then(Value::as_u64) else {
                 continue;
             };
-            if document.is_zero(accessor) == Ok(true) {
+            let is_zero = *zero
+                .entry(accessor)
+                .or_insert_with(|| document.is_zero(accessor) == Ok(true));
+            if is_zero {
                 found.push(ZeroColours {
                     mesh,
                     primitive,
