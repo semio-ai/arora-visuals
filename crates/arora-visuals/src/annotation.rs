@@ -44,7 +44,7 @@
 use std::collections::HashMap;
 
 use bevy::asset::RenderAssetUsages;
-use bevy::camera::visibility::NoFrustumCulling;
+use bevy::camera::visibility::{NoFrustumCulling, VisibilitySystems};
 use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
@@ -302,7 +302,9 @@ fn add_systems(app: &mut App) {
             place
                 .in_set(AnnotationSystems)
                 .after(TransformSystems::Propagate)
-                .before(AxisLineSystems),
+                .before(AxisLineSystems)
+                // Shown or hidden this frame, not the next.
+                .before(VisibilitySystems::VisibilityPropagate),
         );
 }
 
@@ -588,7 +590,28 @@ fn triangulate(points: &[Vec3]) -> (Vec<u32>, Vec3) {
     };
 
     let mut left: Vec<usize> = (0..n).collect();
-    let mut indices = Vec::with_capacity(3 * (n - 2));
+    // A point on top of the one before it, or on the line through its
+    // neighbours, adds no area and leaves no ear to clip at it; it would
+    // stall the clipping into a fan that covers the wrong ground. Grounding
+    // makes such points: two mounts straight above each other drop to one.
+    let mut dropped = true;
+    while dropped && left.len() > 3 {
+        dropped = false;
+        let m = left.len();
+        for k in 0..m {
+            let (a, b, c) = (left[(k + m - 1) % m], left[k], left[(k + 1) % m]);
+            let (pa, pb, pc) = (flat[a], flat[b], flat[c]);
+            if pa.distance(pb) <= LEAST || cross(pa, pb, pc).abs() <= LEAST * LEAST {
+                left.remove(k);
+                dropped = true;
+                break;
+            }
+        }
+    }
+    if left.len() < 3 {
+        return (Vec::new(), normal);
+    }
+    let mut indices = Vec::with_capacity(3 * (left.len() - 2));
     while left.len() > 3 {
         let m = left.len();
         let ear = (0..m).find(|&k| {
@@ -627,19 +650,21 @@ type Nodes<'w, 's> = Query<
     ),
 >;
 
-/// Where a mount is in the world this frame, and how it is turned; `None`
-/// while what it is on cannot be found.
+/// Where a mount is in the world this frame, and the map from its own axes
+/// to the world's: its node's rotation, scale and any shear its parents'
+/// uneven scales give it; `None` while what it is on cannot be found.
 fn locate(
     mount: &Mount,
     frame: &DriverFrame,
     index: &InstanceIndex,
     instances: &Query<&EntityInstance>,
     nodes: &Nodes,
-) -> Option<(Vec3, Quat)> {
+) -> Option<(Vec3, Mat3)> {
     match mount {
-        Mount::World { position } => {
-            Some((frame.0.inverse() * Vec3::from(*position), Quat::IDENTITY))
-        }
+        Mount::World { position } => Some((
+            frame.0.inverse() * Vec3::from(*position),
+            Mat3::from_quat(frame.0.inverse()),
+        )),
         Mount::Element {
             instance,
             id,
@@ -650,8 +675,10 @@ fn locate(
                 return None;
             }
             let node = nodes.get(instance.bindings.elements.get(id)?.node).ok()?;
-            let (_, rotation, _) = node.to_scale_rotation_translation();
-            Some((node.transform_point(Vec3::from(*offset)), rotation))
+            Some((
+                node.transform_point(Vec3::from(*offset)),
+                Mat3::from(node.affine().matrix3),
+            ))
         }
     }
 }
@@ -801,14 +828,14 @@ fn place(
                 frame: orient,
                 size,
                 ..
-            } => find(at).and_then(|(origin, turn)| {
+            } => find(at).and_then(|(origin, axes)| {
                 let direction = Vec3::from(*direction);
                 let along = match orient {
                     Orient::World => frame.0.inverse() * direction,
-                    Orient::Mount => match at {
-                        Mount::World { .. } => frame.0.inverse() * direction,
-                        Mount::Element { .. } => turn * direction,
-                    },
+                    // Along the mount's own axes as the world holds them,
+                    // sheared by any uneven scale above it, at the length
+                    // asked for: a scale stretches the mount, not the arrow.
+                    Orient::Mount => (axes * direction).normalize_or_zero() * direction.length(),
                 };
                 let length = along.length();
                 let unit = measure(size.unwrap_or(GIZMO_SIZE), origin)?;
@@ -1265,6 +1292,73 @@ mod tests {
         set(&mut app, "l", line(world([0.0; 3]), world([1.0, 0.0, 0.0])));
         app.update();
         assert_eq!(asked(&app), 1);
+    }
+
+    #[test]
+    fn repeated_and_collinear_points_add_no_area() {
+        let covered = |points: &[Vec3]| -> f32 {
+            let (indices, _) = triangulate(points);
+            indices
+                .chunks(3)
+                .map(|t| {
+                    let [a, b, c] = [t[0], t[1], t[2]].map(|i| points[i as usize]);
+                    (b - a).cross(c - a).length() / 2.0
+                })
+                .sum()
+        };
+        // The U again, with its second corner repeated.
+        let repeated = [
+            [0.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [3.0, 2.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ]
+        .map(Vec3::from);
+        assert!((covered(&repeated) - 5.0).abs() < 1e-5);
+        // A 2 by 1 rectangle with a point midway along its bottom edge.
+        let collinear = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ]
+        .map(Vec3::from);
+        assert!((covered(&collinear) - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_mount_frame_arrow_follows_its_elements_axis_under_uneven_scale() {
+        let mut app = app();
+        // The foot is turned 45 degrees about Z under a parent stretched
+        // twice along X: its own X runs at atan(1/2) in the world.
+        let parent = app
+            .world_mut()
+            .spawn(Transform::from_scale(Vec3::new(2.0, 1.0, 1.0)))
+            .id();
+        let node = robot(
+            &mut app,
+            Transform::from_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4)),
+        );
+        app.world_mut().entity_mut(node).insert(ChildOf(parent));
+        set(&mut app, "a", arrow([1.0, 0.0, 0.0], Orient::Mount));
+        app.update();
+        app.update();
+        let expected = Vec3::new(2.0, 1.0, 0.0).normalize();
+        assert!(
+            pointing(&app, "a").abs_diff_eq(expected, 1e-5),
+            "{:?}",
+            pointing(&app, "a")
+        );
+        // At the length asked for: the line and its head make one metre.
+        let root = root(&app, "a");
+        let reach = app.world().get::<AxisLine>(root).unwrap().reach;
+        assert!((reach + CONE_LENGTH * 0.25 - 1.0).abs() < 1e-5);
     }
 
     #[test]
