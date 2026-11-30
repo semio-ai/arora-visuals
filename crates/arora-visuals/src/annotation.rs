@@ -44,6 +44,7 @@
 use std::collections::HashMap;
 
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::visibility::NoFrustumCulling;
 use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
@@ -51,7 +52,7 @@ use serde::Deserialize;
 
 use crate::axis_line::{AxisLine, AxisLinePlugin, AxisLineSystems, LineStyle};
 use crate::control::{ControlCamera, DefaultDriverFrame, DriverFrame};
-use crate::instance::{EntityInstance, InstanceIndex};
+use crate::instance::{EntityInstance, InstanceIndex, InstancePlugin};
 use crate::transform_gizmo::{
     add_handle_material, arrow_head, unit_size, GizmoPart, GizmoSize, HandleMaterial,
     HandleUniform, CONE_LENGTH, CONE_RADIUS, GIZMO_SIZE,
@@ -220,6 +221,18 @@ impl Annotations {
 #[derive(Component, Clone, Debug)]
 pub struct Annotated(pub Annotation);
 
+/// On an annotation's root: the camera it is drawn for, the one marked
+/// [`ControlCamera`], so every part of it — lines, heads, dots and fills —
+/// is kept to that camera's view as a gizmo's parts are
+/// ([`view_layer`](crate::view_layer)).
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+pub struct SeenThrough(pub Option<Entity>);
+
+/// On an arrow's head, a marker's dot and a polygon's fill: a part of the
+/// annotation above it, which takes its [`SeenThrough`].
+#[derive(Component, Clone, Copy, Debug)]
+pub struct AnnotationPart;
+
 /// An arrow's head, under its root.
 #[derive(Component)]
 struct Head;
@@ -268,7 +281,9 @@ impl Plugin for AnnotationPlugin {
             return;
         }
         add_handle_material(app);
-        app.add_plugins(AxisLinePlugin);
+        // The index element mounts are found through, whichever other plugin
+        // installs it first.
+        app.add_plugins((AxisLinePlugin, InstancePlugin));
         add_systems(app);
     }
 }
@@ -374,6 +389,7 @@ fn spawn(
     };
     let mut root = commands.spawn((
         Annotated(annotation),
+        SeenThrough::default(),
         Transform::default(),
         Visibility::Hidden,
     ));
@@ -403,6 +419,7 @@ fn spawn(
             Transform::default(),
             Visibility::Inherited,
             GizmoPart,
+            AnnotationPart,
             NotShadowCaster,
             Pickable::IGNORE,
             ChildOf(root),
@@ -477,6 +494,7 @@ fn spawn_outline(
     let root = commands
         .spawn((
             Annotated(annotation),
+            SeenThrough::default(),
             Transform::default(),
             Visibility::Hidden,
         ))
@@ -503,6 +521,10 @@ fn spawn_outline(
             Transform::default(),
             Visibility::Inherited,
             GizmoPart,
+            AnnotationPart,
+            // Its vertices move in the world while its entity stays at the
+            // origin, so bounds taken from its first mesh would cull it.
+            NoFrustumCulling,
             NotShadowCaster,
             Pickable::IGNORE,
             ChildOf(root),
@@ -637,6 +659,7 @@ fn place(
             &mut Transform,
             &mut GlobalTransform,
             &mut Visibility,
+            &mut SeenThrough,
             Option<&mut AxisLine>,
             Option<&Children>,
         ),
@@ -695,7 +718,10 @@ fn place(
     };
     let camera_entity = camera.map(|(entity, ..)| entity);
 
-    for (annotated, mut transform, mut global, mut visibility, line, children) in &mut roots {
+    for (annotated, mut transform, mut global, mut visibility, mut seen, line, children) in
+        &mut roots
+    {
+        seen.set_if_neq(SeenThrough(camera_entity));
         if let Some((mounts, closed, ground)) = annotated.0.outline() {
             let points: Option<Vec<Vec3>> = mounts
                 .iter()
