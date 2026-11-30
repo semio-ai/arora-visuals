@@ -25,7 +25,9 @@ pub struct ZeroColours {
 /// renderer reads it. An attribute whose values cannot be read here (its
 /// data compressed, or outside the binary chunk, or malformed) is left out:
 /// its accessor's `min` and `max` are never taken in place of its data,
-/// since they can disagree with it.
+/// since they can disagree with it. A Draco-compressed primitive is left out
+/// whole: its accessors may name no bufferView, which reads as zeros, while
+/// a renderer decodes them from the compressed buffer.
 pub(crate) fn find(json: &Value, bin: Option<&[u8]>) -> Vec<ZeroColours> {
     let Some(meshes) = json.get("meshes").and_then(Value::as_array) else {
         return Vec::new();
@@ -38,6 +40,12 @@ pub(crate) fn find(json: &Value, bin: Option<&[u8]>) -> Vec<ZeroColours> {
     for (mesh, fields) in meshes.iter().enumerate() {
         let primitives = fields.get("primitives").and_then(Value::as_array);
         for (primitive, prim) in primitives.into_iter().flatten().enumerate() {
+            if prim
+                .pointer("/extensions/KHR_draco_mesh_compression")
+                .is_some()
+            {
+                continue;
+            }
             let Some(accessor) = prim.pointer("/attributes/COLOR_0").and_then(Value::as_u64) else {
                 continue;
             };
@@ -144,6 +152,22 @@ mod tests {
         assert!(find(&elsewhere, Some(&[0u8; 24])).is_empty());
 
         assert!(find(&doc(), None).is_empty());
+    }
+
+    #[test]
+    fn a_draco_compressed_primitive_is_left_alone() {
+        // Its colours are decoded from the Draco buffer; the accessor names
+        // no bufferView, which on its own would read as zeros.
+        let mut json = doc();
+        json["accessors"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("bufferView");
+        assert_eq!(find(&json, Some(&[0u8; 24])).len(), 1);
+        json["meshes"][0]["primitives"][0]["extensions"] = json!({
+            "KHR_draco_mesh_compression": { "bufferView": 0, "attributes": { "COLOR_0": 0 } }
+        });
+        assert!(find(&json, Some(&[0u8; 24])).is_empty());
     }
 
     #[test]
