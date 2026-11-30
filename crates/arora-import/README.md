@@ -3,10 +3,45 @@
 Optional passes a `.glb` goes through when an asset is imported, before any
 renderer loads it, shared by every Semio product that loads GLB assets. The
 crate has no Bevy dependency: a pass rewrites a file's bytes, so it stays out
-of the workspace's Bevy lockstep. Each pass rewrites mesh data in place and reports
-what it did; the JSON chunk is preserved byte-for-byte.
+of the workspace's Bevy lockstep. A mesh pass rewrites mesh data in place and
+reports what it did, preserving the JSON chunk byte-for-byte. A repair
+rewrites only the JSON fields of a defect it was asked to fix.
 
 ## Passes
+
+### Repairs: `--diagnose`, `--repair-node-transforms`, `--repair-zero-vertex-colours`
+
+Some files are read differently by different renderers: one draws them as
+their author saw them, another rejects them or draws them wrongly. A repair
+fixes one such defect, and only when it is asked for. Each is an option, off
+by default, so a file is never rewritten unasked. A host that loads a model
+diagnoses it and can offer the repair when a model draws wrongly; the same
+options fix stored files from the command line.
+
+- **Node transforms written with `null` components** (`--repair-node-transforms`).
+  Some URDF exports write a joint origin's missing pitch or yaw as `null`,
+  and the node rotation built from it as `[null, null, null, null]`. glTF
+  requires numbers there: three.js takes the nulls as zeros and draws the
+  node unrotated, losing the roll the origin does give, while Bevy's glTF
+  loader rejects the whole file. The exporter places each
+  joint under a node that carries the joint's origin and records that origin
+  in the joint node's `RobotData`, so the repair rebuilds a broken rotation
+  from that origin's roll, pitch and yaw (URDF's fixed-axis order) and a
+  broken translation from its translation, a missing component taken as 0. A
+  field with no joint beneath the node to go by is dropped, leaving the glTF
+  default.
+- **Vertex colours that are zero everywhere** (`--repair-zero-vertex-colours`).
+  glTF multiplies a primitive's `COLOR_0` into its base colour, so a renderer
+  following the specification draws a primitive whose vertex colours are all
+  zero black. three.js draws it in its material's colour unless the material
+  sets `vertexColors`, so models exported from three.js can carry such an
+  attribute unnoticed. The repair drops the attribute; a primitive with any
+  non-zero vertex colour keeps it, and so does one whose colours cannot be
+  read as a renderer reads them (compressed, or outside the binary chunk),
+  since its accessor's `min` and `max` can disagree with its data.
+
+`--diagnose` lists every defect a repair fixes, with the flag that fixes it,
+and changes nothing.
 
 ### `--morph-triangles`
 
@@ -89,6 +124,8 @@ whole.
 ## Usage
 
 ```
+arora-import --diagnose *.glb                        # list the defects a repair fixes; exit 1 if any (CI)
+arora-import --repair-node-transforms asset.glb      # fix one; original saved as asset.glb.bak
 arora-import --morph-triangles asset.glb             # safe mode; rewrite in place, original saved as asset.glb.bak
 arora-import --morph-triangles=overall asset.glb     # overall mode
 arora-import --morph-triangles asset.glb -o out.glb  # write elsewhere; input untouched
@@ -125,6 +162,11 @@ face.glb: mouth (primitive 0, 65 vertices): retriangulated (not flat, so its sur
 ```
 
 ## Library
+
+`arora_import::diagnose(&bytes)` reports the defects a repair fixes, and
+`arora_import::repair(&bytes, RepairOptions { .. })` applies the chosen ones,
+returning the rewritten file (when a chosen repair changed anything) with
+the diagnosis.
 
 `arora_import::optimize_morph_triangles(&bytes, Mode::Safe)` runs the same pass and
 returns the rewritten file (when anything changed) with its

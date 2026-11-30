@@ -235,6 +235,91 @@ impl<'a> Document<'a> {
             .collect())
     }
 
+    /// Whether every value an accessor holds is zero, read as a renderer
+    /// reads it: its bufferView, or zeros where it has none, with its sparse
+    /// substitution applied. A float compares by value, so `-0.0` is zero.
+    /// Bytes this reader cannot see as a renderer would (compressed, or in a
+    /// buffer other than the binary chunk) are [`Unsupported`], never taken
+    /// for zeros, and nothing is allocated per element, so a corrupt count is
+    /// bounded by the bytes that would have to hold it.
+    pub fn is_zero(&self, accessor: u64) -> Result<bool, Unsupported> {
+        let acc = self.get("accessors", accessor)?;
+        let element = element_size(acc)
+            .ok_or_else(|| malformed(format!("accessors[{accessor}] has no element size")))?;
+        let float = acc.get("componentType").and_then(Value::as_u64) == Some(FLOAT);
+        let zero = |at: usize| -> bool {
+            let bytes = &self.bin[at..at + element];
+            if float {
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|c| f32::from_le_bytes(*c) == 0.0)
+            } else {
+                bytes.iter().all(|&b| b == 0)
+            }
+        };
+        let count = self.count(accessor)?;
+
+        // The elements a sparse substitution replaces, and whether every
+        // value it puts there is zero.
+        let mut replaced = std::collections::HashSet::new();
+        if let Some(sparse) = acc.get("sparse") {
+            let n =
+                sparse.get("count").and_then(Value::as_u64).ok_or_else(|| {
+                    malformed(format!("accessors[{accessor}].sparse has no count"))
+                })? as usize;
+            let indices = sparse
+                .get("indices")
+                .ok_or_else(|| malformed(format!("accessors[{accessor}].sparse has no indices")))?;
+            for target in self.read_uints(indices, n)? {
+                if target as usize >= count {
+                    return Err(malformed(format!(
+                        "accessors[{accessor}] sparse index out of range"
+                    )));
+                }
+                replaced.insert(target as usize);
+            }
+            let values = sparse
+                .get("values")
+                .ok_or_else(|| malformed(format!("accessors[{accessor}].sparse has no values")))?;
+            let view = self.view(
+                values
+                    .get("bufferView")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| malformed("sparse values have no bufferView"))?,
+            )?;
+            let base = byte_offset(values, &view)?;
+            if !fits(base, n, element, element, &view) {
+                return Err(malformed(format!(
+                    "accessors[{accessor}] sparse values run past their bufferView"
+                )));
+            }
+            if !(0..n).all(|i| zero(base + i * element)) {
+                return Ok(false);
+            }
+        }
+
+        // Without a bufferView the accessor starts from zeros.
+        let Some(view) = acc.get("bufferView").and_then(Value::as_u64) else {
+            return Ok(true);
+        };
+        let view = self.view(view)?;
+        let base = byte_offset(acc, &view)?;
+        let stride = view.stride.unwrap_or(element);
+        if stride < element {
+            return Err(malformed(format!(
+                "accessors[{accessor}] has a byteStride shorter than its elements"
+            )));
+        }
+        if !fits(base, count, stride, element, &view) {
+            return Err(malformed(format!(
+                "accessors[{accessor}] runs past its bufferView"
+            )));
+        }
+        Ok((0..count).all(|i| replaced.contains(&i) || zero(base + i * stride)))
+    }
+
     /// Reads an index accessor and returns its values with the byte range
     /// they occupy in the binary chunk, which [`write_index`] rewrites.
     pub fn read_indices(&self, accessor: u64) -> Result<(Vec<u32>, IndexSlots), Unsupported> {

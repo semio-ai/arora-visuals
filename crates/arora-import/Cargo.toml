@@ -13,5 +13,7 @@ description = "Optional passes over a GLB at import time, such as choosing trian
 # No Bevy: the passes rewrite a file's bytes before any renderer loads it, so
 # this crate stays out of the workspace's Bevy lockstep.
 [dependencies]
-serde_json = { workspace = true }
+# `raw_value`: a repair carries every value it does not change over as the
+# text it was written as, so a number no float can hold keeps its digits.
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }

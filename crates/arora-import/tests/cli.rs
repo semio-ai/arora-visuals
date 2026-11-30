@@ -5,7 +5,7 @@ mod common;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use common::{build, mouth};
+use common::{build, mouth, with_json};
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_arora-import"))
@@ -136,4 +136,49 @@ fn a_part_safe_mode_declined_is_listed_even_when_no_pose_still_folds() {
         stdout.contains("quad (primitive 0, 4 vertices): kept (overall mode would rewrite it"),
         "{stdout}"
     );
+}
+
+#[test]
+fn a_repair_is_reported_by_diagnose_and_applied_only_when_named() {
+    let path = scratch("repair");
+    let broken = with_json(&build(&[mouth(10)]).bytes, |doc| {
+        doc["nodes"][0]["rotation"] = serde_json::json!([null, null, null, null]);
+    });
+    std::fs::write(&path, &broken).unwrap();
+    let p = path.to_str().unwrap();
+
+    let diagnosed = run(&["--diagnose", p]);
+    assert_eq!(diagnosed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&diagnosed.stdout)
+        .contains("node 0: rotation not valid glTF: needs --repair-node-transforms"));
+    assert_eq!(std::fs::read(&path).unwrap(), broken);
+
+    // The other repair leaves this defect alone.
+    assert_eq!(
+        run(&["--repair-zero-vertex-colours", p]).status.code(),
+        Some(0)
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), broken);
+
+    // Both passes in one run, the repair first: after it the file checks
+    // clean.
+    assert_eq!(
+        run(&["--repair-node-transforms", "--morph-triangles", p])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(run(&["--diagnose", p]).status.code(), Some(0));
+}
+
+#[test]
+fn diagnose_takes_no_pass() {
+    let path = scratch("diagnose-pass");
+    std::fs::write(&path, build(&[mouth(10)]).bytes).unwrap();
+    let result = run(&[
+        "--diagnose",
+        "--repair-node-transforms",
+        path.to_str().unwrap(),
+    ]);
+    assert_eq!(result.status.code(), Some(2));
 }
