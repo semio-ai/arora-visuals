@@ -844,7 +844,12 @@ fn place(
                     Orient::Mount => (axes * direction).normalize_or_zero() * direction.length(),
                 };
                 let length = along.length();
-                let unit = measure(size.unwrap_or(GIZMO_SIZE), origin)?;
+                // Its head is sized where the arrow stands, as a gizmo's are,
+                // or, with that behind the camera, at its tip: an arrow
+                // running out past the eye is drawn where it is seen. With
+                // both behind, the whole of it is.
+                let size = size.unwrap_or(GIZMO_SIZE);
+                let unit = measure(size, origin).or_else(|| measure(size, origin + along))?;
                 (length > LEAST).then(|| {
                     // A head longer than the arrow shrinks to fit it.
                     let head = (CONE_LENGTH * unit).min(length);
@@ -1001,6 +1006,53 @@ mod tests {
             .unwrap()
             .rotation
             * Vec3::Y
+    }
+
+    /// An arrow sized in pixels whose base is behind the camera, with its
+    /// tip in front, is drawn; one wholly behind it hides.
+    #[test]
+    fn an_arrow_from_behind_the_camera_is_drawn_where_it_is_seen() {
+        use bevy::camera::{CameraProjection, ComputedCameraValues, RenderTargetInfo};
+
+        let mut app = app();
+        app.world_mut().spawn((
+            Camera {
+                computed: ComputedCameraValues {
+                    clip_from_view: PerspectiveProjection {
+                        aspect_ratio: 1.0,
+                        ..default()
+                    }
+                    .get_clip_from_view(),
+                    target_info: Some(RenderTargetInfo {
+                        physical_size: UVec2::splat(400),
+                        scale_factor: 1.0,
+                    }),
+                    ..default()
+                },
+                ..default()
+            },
+            // At the origin, looking down +X.
+            Transform::IDENTITY.looking_to(Vec3::X, Vec3::Z),
+            ControlCamera,
+            DriverFrame(Quat::IDENTITY),
+        ));
+        let arrow = |length: f32| Annotation::Arrow {
+            at: world([-1.0, 0.2, 0.0]),
+            direction: [length, 0.0, 0.0],
+            frame: Orient::World,
+            color: None,
+            size: Some(GizmoSize::Pixels(80.0)),
+        };
+        // From a metre behind the eye, out to three in front.
+        set(&mut app, "a", arrow(4.0));
+        app.update();
+        app.update();
+        let shown = |app: &App| *app.world().get::<Visibility>(root(app, "a")).unwrap();
+        assert_eq!(shown(&app), Visibility::Inherited);
+        // Ending half a metre behind the eye: none of it is seen.
+        set(&mut app, "a", arrow(0.5));
+        app.update();
+        assert_eq!(shown(&app), Visibility::Hidden);
     }
 
     #[test]
