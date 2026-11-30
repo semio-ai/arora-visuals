@@ -44,9 +44,13 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
     let out_from = (world_from_local * vec4(vertex.position.x, 0.0, vertex.position.z, 0.0)).xyz;
     var position = centre + out_from;
     if line.width_per_w > 0.0 {
-        // Behind the eye, w is negative and the tube is clipped anyway; it is
-        // kept from turning inside out on the way.
-        let w = max(position_world_to_clip(centre).w, 0.0);
+        // w is affine along the line, so a radius in proportion to it,
+        // interpolated between the tube's two rings, is in proportion to it
+        // at every point between. That holds only while w is left as it is:
+        // past the eye it is negative and the tube turns inside out there,
+        // which is clipped; held at zero, the part in front would taper
+        // toward the eye instead.
+        let w = position_world_to_clip(centre).w;
         position = centre + normalize(out_from) * 0.5 * line.width_per_w * w;
     }
     var out: VertexOutput;
