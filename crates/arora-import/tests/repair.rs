@@ -191,6 +191,26 @@ fn a_repair_keeps_every_value_it_does_not_change_as_written() {
 }
 
 #[test]
+fn a_malformed_sibling_survives_a_repair_of_its_neighbour() {
+    let text = r#"{"asset":{"version":"2.0"},"nodes":[{"rotation":[null,null,null,null]},null,7],"meshes":[null,{"primitives":[null,{"attributes":{"COLOR_0":0}}]}],"accessors":[{"componentType":5126,"type":"VEC3","count":1}]}"#;
+    let all = RepairOptions {
+        node_transforms: true,
+        zero_vertex_colours: true,
+    };
+    let repaired = repair(&glb_text(text), all).expect("the file parses");
+    assert_eq!(repaired.diagnosis.node_transforms.len(), 1);
+    assert_eq!(repaired.diagnosis.zero_vertex_colours.len(), 1);
+    let bytes = repaired.bytes.expect("both defects are repaired");
+    let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let out: Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
+    assert_eq!(out["nodes"], json!([{}, null, 7]));
+    assert_eq!(
+        out["meshes"],
+        json!([null, { "primitives": [null, { "attributes": {} }] }])
+    );
+}
+
+#[test]
 fn a_file_that_is_not_a_glb_is_an_error() {
     assert!(diagnose(b"not a glb").is_err());
 }
