@@ -2,15 +2,26 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use arora_import::morph_triangles::{Outcome as PartOutcome, Part, ShapeKind, STILL_FOLDS};
-use arora_import::{optimize_morph_triangles, Mode};
+use arora_import::{diagnose, optimize_morph_triangles, repair, Diagnosis, Mode, RepairOptions};
 
 const USAGE: &str = "\
-Run optional import passes over .glb files. Each pass rewrites mesh
-data only; the JSON chunk is preserved byte-for-byte.
+Run optional import passes over .glb files. A mesh pass rewrites mesh
+data only and preserves the JSON chunk byte-for-byte; a repair rewrites
+only the JSON fields of the defects it is asked to fix.
 
 Usage: arora-import <PASS>... [OPTIONS] <input.glb>...
+       arora-import --diagnose <input.glb>...
 
-Passes (at least one):
+Passes (at least one; repairs run before the mesh passes):
+      --repair-node-transforms
+                         Rebuild node rotations, translations and scales
+                         written with null components: a rotation or
+                         translation from the origin of the joint the node
+                         carries, a missing component taken as 0, and a
+                         field with no joint to go by dropped.
+      --repair-zero-vertex-colours
+                         Drop COLOR_0 attributes that are zero on every
+                         vertex, which a renderer following glTF draws black.
       --morph-triangles[=safe|overall]
                          Re-triangulate each part modelled as one large
                          polygon so its triangles stay unfolded across its
@@ -25,6 +36,9 @@ Passes (at least one):
                            are listed.
 
 Options:
+      --diagnose       List every defect a repair fixes, write nothing, and
+                       exit with status 1 when any input has one. Takes no
+                       pass.
   -o, --output <path>  Write the result to <path> instead of rewriting the
                        input (single input only).
       --dry-run        Report what would change without writing anything.
@@ -48,8 +62,10 @@ struct Options {
     output: Option<PathBuf>,
     dry_run: bool,
     check: bool,
-    /// The morph-triangle pass's mode; the only pass, so always chosen.
-    morph_triangles: Mode,
+    diagnose: bool,
+    repair: RepairOptions,
+    /// The morph-triangle pass's mode, when that pass is chosen.
+    morph_triangles: Option<Mode>,
 }
 
 /// `Ok(None)` means help was printed and the process should exit cleanly.
@@ -59,6 +75,8 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
     let mut dry_run = false;
     let mut check = false;
     let mut morph_triangles = None;
+    let mut repair = RepairOptions::default();
+    let mut diagnose = false;
     let mut positional_only = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -80,6 +98,9 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
             }
             "--dry-run" => dry_run = true,
             "--check" => check = true,
+            "--repair-node-transforms" => repair.node_transforms = true,
+            "--repair-zero-vertex-colours" => repair.zero_vertex_colours = true,
+            "--diagnose" => diagnose = true,
             "--morph-triangles" | "--morph-triangles=safe" => morph_triangles = Some(Mode::Safe),
             "--morph-triangles=overall" => morph_triangles = Some(Mode::Overall),
             other => {
@@ -91,9 +112,15 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
             }
         }
     }
-    let Some(morph_triangles) = morph_triangles else {
-        return Err("no pass selected (use --morph-triangles)".to_string());
-    };
+    let any_pass = morph_triangles.is_some() || repair != RepairOptions::default();
+    if diagnose && any_pass {
+        return Err("--diagnose takes no pass".to_string());
+    }
+    if !diagnose && !any_pass {
+        return Err("no pass selected (use --repair-node-transforms, \
+             --repair-zero-vertex-colours or --morph-triangles; or --diagnose)"
+            .to_string());
+    }
     if inputs.is_empty() {
         return Err("no input files given".to_string());
     }
@@ -105,6 +132,8 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
         output,
         dry_run,
         check,
+        diagnose,
+        repair,
         morph_triangles,
     }))
 }
@@ -206,14 +235,80 @@ fn print_part(path: &Path, part: &Part) {
     }
 }
 
+/// Prints each defect found, and for a repair run whether it was fixed or
+/// which flag would fix it.
+fn print_diagnosis(path: &Path, diagnosis: &Diagnosis, applied: Option<RepairOptions>) {
+    let state = |fixed: bool, flag: &str| match applied {
+        Some(_) if fixed => "rebuilt".to_string(),
+        _ => format!("needs {flag}"),
+    };
+    let fix_nodes = applied.is_some_and(|o| o.node_transforms);
+    for node in &diagnosis.node_transforms {
+        let fields: Vec<&str> = [
+            (node.rotation, "rotation"),
+            (node.translation, "translation"),
+            (node.scale, "scale"),
+        ]
+        .into_iter()
+        .filter_map(|(broken, name)| broken.then_some(name))
+        .collect();
+        println!(
+            "{}: node {}: {} not valid glTF: {}",
+            path.display(),
+            node.node,
+            fields.join(", "),
+            state(fix_nodes, "--repair-node-transforms")
+        );
+    }
+    let fix_colours = applied.is_some_and(|o| o.zero_vertex_colours);
+    for found in &diagnosis.zero_vertex_colours {
+        let name = found
+            .mesh_name
+            .clone()
+            .unwrap_or_else(|| format!("mesh {}", found.mesh));
+        let what = if fix_colours {
+            "dropped".to_string()
+        } else {
+            state(false, "--repair-zero-vertex-colours")
+        };
+        println!(
+            "{}: {name} (primitive {}): COLOR_0 is zero on every vertex: {what}",
+            path.display(),
+            found.primitive
+        );
+    }
+}
+
 fn process_file(path: &Path, options: &Options) -> Result<Outcome, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read: {e}"))?;
-    let optimized =
-        optimize_morph_triangles(&bytes, options.morph_triangles).map_err(|e| e.to_string())?;
-    for part in &optimized.report.parts {
-        print_part(path, part);
+    if options.diagnose {
+        let diagnosis = diagnose(&bytes).map_err(|e| e.to_string())?;
+        print_diagnosis(path, &diagnosis, None);
+        if diagnosis.is_clean() {
+            println!("{}: no defects", path.display());
+            return Ok(Outcome::Unchanged);
+        }
+        return Ok(Outcome::WouldChange);
     }
-    let Some(out_bytes) = optimized.bytes else {
+    // Each pass reads what the one before it wrote; `None` until one
+    // changes something.
+    let mut changed: Option<Vec<u8>> = None;
+    if options.repair != RepairOptions::default() {
+        let repaired = repair(&bytes, options.repair).map_err(|e| e.to_string())?;
+        print_diagnosis(path, &repaired.diagnosis, Some(options.repair));
+        changed = repaired.bytes;
+    }
+    if let Some(mode) = options.morph_triangles {
+        let input = changed.as_deref().unwrap_or(&bytes);
+        let optimized = optimize_morph_triangles(input, mode).map_err(|e| e.to_string())?;
+        for part in &optimized.report.parts {
+            print_part(path, part);
+        }
+        if optimized.bytes.is_some() {
+            changed = optimized.bytes;
+        }
+    }
+    let Some(out_bytes) = changed else {
         // --output names where the result goes, so it is written even when
         // the result is the input: a stale file left there would read as
         // this run's output.
@@ -272,7 +367,7 @@ fn main() -> ExitCode {
     }
     if failed {
         ExitCode::from(2)
-    } else if options.check && would_change {
+    } else if (options.check || options.diagnose) && would_change {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
