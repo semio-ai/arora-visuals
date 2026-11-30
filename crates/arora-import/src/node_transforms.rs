@@ -2,8 +2,9 @@
 //!
 //! Some URDF exports write a joint origin's missing pitch or yaw as `null`,
 //! and the node rotation built from it as `[null, null, null, null]`. glTF
-//! requires numbers there. A renderer that reads the array leniently gets
-//! NaN and draws on; Bevy's glTF loader refuses the whole file.
+//! requires numbers there. three.js copies the nulls into the quaternion and
+//! its arithmetic takes them as zeros, so it draws the node unrotated, losing
+//! the roll the origin does give; Bevy's glTF loader refuses the whole file.
 //!
 //! The exporter places each joint under a node that carries the joint's
 //! origin, and records that origin in the joint node's `RobotData`. So a

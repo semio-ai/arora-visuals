@@ -21,8 +21,9 @@ options fix stored files from the command line.
 - **Node transforms written with `null` components** (`--repair-node-transforms`).
   Some URDF exports write a joint origin's missing pitch or yaw as `null`,
   and the node rotation built from it as `[null, null, null, null]`. glTF
-  requires numbers there: three.js reads the array as NaN and draws on,
-  while Bevy's glTF loader rejects the whole file. The exporter places each
+  requires numbers there: three.js takes the nulls as zeros and draws the
+  node unrotated, losing the roll the origin does give, while Bevy's glTF
+  loader rejects the whole file. The exporter places each
   joint under a node that carries the joint's origin and records that origin
   in the joint node's `RobotData`, so the repair rebuilds a broken rotation
   from that origin's roll, pitch and yaw (URDF's fixed-axis order) and a
@@ -35,7 +36,9 @@ options fix stored files from the command line.
   zero black. three.js draws it in its material's colour unless the material
   sets `vertexColors`, so models exported from three.js can carry such an
   attribute unnoticed. The repair drops the attribute; a primitive with any
-  non-zero vertex colour keeps it.
+  non-zero vertex colour keeps it, and so does one whose colours cannot be
+  read as a renderer reads them (compressed, or outside the binary chunk),
+  since its accessor's `min` and `max` can disagree with its data.
 
 `--diagnose` lists every defect a repair fixes, with the flag that fixes it,
 and changes nothing.
