@@ -17,6 +17,7 @@
 //! the entity's position and turn but not its scale.
 
 use bevy::asset::{embedded_asset, embedded_path, AssetPath};
+use bevy::camera::visibility::VisibilitySystems;
 use bevy::camera::CameraUpdateSystems;
 use bevy::light::NotShadowCaster;
 use bevy::mesh::{CylinderAnchor, CylinderMeshBuilder, MeshVertexBufferLayoutRef};
@@ -194,7 +195,11 @@ impl Plugin for AxisLinePlugin {
                 .after(TransformSystems::Propagate)
                 // A width in pixels is measured through the camera's
                 // projection, which is brought to this frame's viewport there.
-                .after(CameraUpdateSystems),
+                .after(CameraUpdateSystems)
+                // A half shown or hidden here is seen so in this frame: with
+                // a frame drawn only on request, a change left for the next
+                // one may not be drawn at all.
+                .before(VisibilitySystems::VisibilityPropagate),
         );
     }
 }
