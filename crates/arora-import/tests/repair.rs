@@ -152,6 +152,44 @@ fn a_clean_file_is_not_rewritten_whatever_is_asked() {
     assert!(repaired.diagnosis.is_clean());
 }
 
+/// A GLB whose JSON chunk is `text` exactly, with an empty binary chunk.
+fn glb_text(text: &str) -> Vec<u8> {
+    let mut json = text.as_bytes().to_vec();
+    json.resize(json.len().div_ceil(4) * 4, b' ');
+    let total = 12 + 8 + json.len() + 8;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&json);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out
+}
+
+#[test]
+fn a_repair_keeps_every_value_it_does_not_change_as_written() {
+    // Past u64, so a float would round it; and a number written as text that
+    // reads back differently from how a float would print it.
+    let text = r#"{"asset":{"version":"2.0"},"extras":{"id":18446744073709551617,"exact":0.30000000000000004000},"nodes":[{"rotation":[null,null,null,null],"extras":{"seq":123456789012345678901234567890}}]}"#;
+    let options = RepairOptions {
+        node_transforms: true,
+        ..Default::default()
+    };
+    let bytes = repair(&glb_text(text), options)
+        .expect("the file parses")
+        .bytes
+        .expect("the broken rotation is rebuilt");
+    let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let out = std::str::from_utf8(&bytes[20..20 + len]).unwrap();
+    assert!(out.contains("18446744073709551617"), "{out}");
+    assert!(out.contains("0.30000000000000004000"), "{out}");
+    assert!(out.contains("123456789012345678901234567890"), "{out}");
+    assert!(!out.contains("null"), "{out}");
+}
+
 #[test]
 fn a_file_that_is_not_a_glb_is_an_error() {
     assert!(diagnose(b"not a glb").is_err());

@@ -145,11 +145,91 @@ pub fn repair(glb: &[u8], options: RepairOptions) -> Result<Repaired, ImportErro
             diagnosis,
         });
     }
-    container.json = serde_json::to_vec(&json)?;
+    container.json = rewrite(&container.json, &json, &diagnosis, options)?;
     Ok(Repaired {
         bytes: Some(container.to_bytes()),
         diagnosis,
     })
+}
+
+/// A JSON object whose values are kept as the text they were written as.
+type RawObject = std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>;
+
+/// JSON text, kept as written.
+fn raw(text: String) -> Result<Box<serde_json::value::RawValue>, serde_json::Error> {
+    serde_json::value::RawValue::from_string(text)
+}
+
+/// The original JSON chunk with only the repaired fields replaced, taken from
+/// `fixed`. Everything else is carried over as the text it was written as,
+/// so a value a repair does not touch is not read into a number and written
+/// back: an integer past what a float holds keeps its digits. Key order
+/// within a rewritten object and whitespace may change; no value does.
+fn rewrite(
+    original: &[u8],
+    fixed: &serde_json::Value,
+    diagnosis: &Diagnosis,
+    options: RepairOptions,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut top: RawObject = serde_json::from_slice(original)?;
+    if options.node_transforms && !diagnosis.node_transforms.is_empty() {
+        if let Some(nodes) = top.get("nodes") {
+            let mut nodes: Vec<RawObject> = serde_json::from_str(nodes.get())?;
+            for broken in &diagnosis.node_transforms {
+                let Some(node) = nodes.get_mut(broken.node) else {
+                    continue;
+                };
+                for (field, is_broken) in [
+                    ("rotation", broken.rotation),
+                    ("translation", broken.translation),
+                    ("scale", broken.scale),
+                ] {
+                    if !is_broken {
+                        continue;
+                    }
+                    match fixed["nodes"][broken.node].get(field) {
+                        Some(value) => {
+                            node.insert(field.to_owned(), raw(serde_json::to_string(value)?)?);
+                        }
+                        None => {
+                            node.remove(field);
+                        }
+                    }
+                }
+            }
+            top.insert("nodes".to_owned(), raw(serde_json::to_string(&nodes)?)?);
+        }
+    }
+    if options.zero_vertex_colours && !diagnosis.zero_vertex_colours.is_empty() {
+        if let Some(meshes) = top.get("meshes") {
+            let mut meshes: Vec<RawObject> = serde_json::from_str(meshes.get())?;
+            for found in &diagnosis.zero_vertex_colours {
+                let Some(mesh) = meshes.get_mut(found.mesh) else {
+                    continue;
+                };
+                let Some(primitives) = mesh.get("primitives") else {
+                    continue;
+                };
+                let mut primitives: Vec<RawObject> = serde_json::from_str(primitives.get())?;
+                if let Some(primitive) = primitives.get_mut(found.primitive) {
+                    if let Some(attributes) = primitive.get("attributes") {
+                        let mut attributes: RawObject = serde_json::from_str(attributes.get())?;
+                        attributes.remove("COLOR_0");
+                        primitive.insert(
+                            "attributes".to_owned(),
+                            raw(serde_json::to_string(&attributes)?)?,
+                        );
+                    }
+                }
+                mesh.insert(
+                    "primitives".to_owned(),
+                    raw(serde_json::to_string(&primitives)?)?,
+                );
+            }
+            top.insert("meshes".to_owned(), raw(serde_json::to_string(&meshes)?)?);
+        }
+    }
+    serde_json::to_vec(&top)
 }
 
 fn find(container: &Glb, json: &serde_json::Value) -> Diagnosis {

@@ -36,9 +36,9 @@ pub(crate) fn find(json: &Value) -> Vec<BrokenNode> {
         .filter_map(|(node, fields)| {
             let found = BrokenNode {
                 node,
-                rotation: is_broken(fields.get("rotation")),
-                translation: is_broken(fields.get("translation")),
-                scale: is_broken(fields.get("scale")),
+                rotation: is_broken(fields.get("rotation"), 4),
+                translation: is_broken(fields.get("translation"), 3),
+                scale: is_broken(fields.get("scale"), 3),
             };
             (found.rotation || found.translation || found.scale).then_some(found)
         })
@@ -85,14 +85,18 @@ pub(crate) fn rebuild(json: &mut Value, broken: &[BrokenNode]) {
     }
 }
 
-/// A transform field is broken when it is present and not wholly finite
-/// numbers. An absent field is the glTF default, not a defect.
-fn is_broken(field: Option<&Value>) -> bool {
+/// A transform field is broken when it is present and not exactly its
+/// components (four for a rotation, three for a translation or a scale), all
+/// finite numbers. An absent field is the glTF default, not a defect.
+fn is_broken(field: Option<&Value>, components: usize) -> bool {
     match field {
         None => false,
-        Some(Value::Array(items)) => items
-            .iter()
-            .any(|v| !v.as_f64().is_some_and(f64::is_finite)),
+        Some(Value::Array(items)) => {
+            items.len() != components
+                || items
+                    .iter()
+                    .any(|v| !v.as_f64().is_some_and(f64::is_finite))
+        }
         Some(_) => true,
     }
 }
@@ -233,6 +237,25 @@ mod tests {
         let broken = find(&doc);
         rebuild(&mut doc, &broken);
         assert!(doc["nodes"][0].get("rotation").is_none());
+    }
+
+    #[test]
+    fn a_transform_of_the_wrong_length_is_broken() {
+        let mut doc = json!({ "nodes": [
+            { "rotation": [], "translation": [1.0, 2.0], "scale": [1.0, 1.0, 1.0, 1.0] }
+        ]});
+        let broken = find(&doc);
+        assert_eq!(
+            broken,
+            vec![BrokenNode {
+                node: 0,
+                rotation: true,
+                translation: true,
+                scale: true
+            }]
+        );
+        rebuild(&mut doc, &broken);
+        assert_eq!(doc["nodes"][0], json!({}));
     }
 
     #[test]
