@@ -6,8 +6,17 @@
 // a line running both ways is symmetric about it. The same v fades the line
 // out toward its end, so it trails off rather than stopping on a hard edge;
 // one smoothstep per fragment, nothing more drawn.
+//
+// A line sized in pixels keeps its width on screen all along it: the tube is
+// widened at each point by that point's clip-space w, which a point's metres
+// per pixel go as, so the near end of a long line is not drawn fat nor the far
+// end thin.
 
-import bevy_pbr::render::forward_io::VertexOutput;
+import bevy_pbr::render::{
+    forward_io::{Vertex, VertexOutput, decompress_vertex},
+    mesh_functions,
+    view_transformations::position_world_to_clip,
+};
 
 struct AxisLine {
     colour: vec4<f32>,
@@ -18,10 +27,35 @@ struct AxisLine {
     // Where along the half the fade begins, as a fraction of its length; 1 or
     // more for no fade.
     fade_from: f32,
-    _padding: f32,
+    // The width at a point as a share of its clip-space w; zero for a line
+    // sized in metres, whose tube is drawn as it is placed.
+    width_per_w: f32,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> line: AxisLine;
+
+@vertex
+fn vertex(vertex_in: Vertex) -> VertexOutput {
+    let vertex = decompress_vertex(vertex_in, vertex_in.instance_index);
+    let world_from_local = mesh_functions::get_world_from_local(vertex_in.instance_index);
+    // The tube is a unit circle around its local Y: the point on the line
+    // this vertex rings, and the way out from it.
+    let centre = (world_from_local * vec4(0.0, vertex.position.y, 0.0, 1.0)).xyz;
+    let out_from = (world_from_local * vec4(vertex.position.x, 0.0, vertex.position.z, 0.0)).xyz;
+    var position = centre + out_from;
+    if line.width_per_w > 0.0 {
+        // Behind the eye, w is negative and the tube is clipped anyway; it is
+        // kept from turning inside out on the way.
+        let w = max(position_world_to_clip(centre).w, 0.0);
+        position = centre + normalize(out_from) * 0.5 * line.width_per_w * w;
+    }
+    var out: VertexOutput;
+    out.world_position = vec4(position, 1.0);
+    out.position = position_world_to_clip(position);
+    out.world_normal = normalize(out_from);
+    out.uv = vertex.uv;
+    return out;
+}
 
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {

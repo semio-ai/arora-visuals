@@ -98,7 +98,10 @@ pub struct AxisLineUniform {
     pub dashes: f32,
     pub duty: f32,
     pub fade_from: f32,
-    pub _padding: f32,
+    /// The line's width at each point as a share of the clip-space `w`
+    /// there, so its width on screen is the same all along it; zero to keep
+    /// the width the mesh is placed at, in metres.
+    pub width_per_w: f32,
 }
 
 /// A line's material: one flat colour in dashes, never hidden; see
@@ -110,6 +113,12 @@ pub struct AxisLineMaterial {
 }
 
 impl Material for AxisLineMaterial {
+    fn vertex_shader() -> ShaderRef {
+        ShaderRef::Path(
+            AssetPath::from_path_buf(embedded_path!("axis_line.wesl")).with_source("embedded"),
+        )
+    }
+
     fn fragment_shader() -> ShaderRef {
         ShaderRef::Path(
             AssetPath::from_path_buf(embedded_path!("axis_line.wesl")).with_source("embedded"),
@@ -320,6 +329,13 @@ fn measured_at(
         .next()
 }
 
+/// The clip-space `w` of `point` through `camera`: its depth in front of the
+/// eye under perspective, one under an orthographic projection.
+fn clip_w((camera, eye): (&Camera, &GlobalTransform), point: Vec3) -> f32 {
+    let view = eye.to_matrix().inverse() * point.extend(1.0);
+    (camera.clip_from_view() * view).w
+}
+
 /// Lays each line's halves along it at its reach and width, and sets its
 /// dashes and colour.
 fn place_lines(
@@ -336,6 +352,11 @@ fn place_lines(
             (size, Some(camera)) => unit_size(size, camera, origin),
             (GizmoSize::Pixels(_), None) => None,
         };
+        // The width in pixels holds along the whole line, not only where it is
+        // measured: under perspective a point's metres per pixel go as its
+        // clip-space `w`, so the shader widens the tube by `w`, at the share
+        // of it measured here.
+        let mut width_per_w = 0.0;
         let width = match camera {
             Some(camera) => unit
                 .and_then(|unit| {
@@ -348,8 +369,14 @@ fn place_lines(
                     });
                     measured_at(camera, origin, ends)
                 })
-                .and_then(|point| metres_per_pixel(camera, point))
-                .map(|metres| metres * WIDTH_PX),
+                .and_then(|point| {
+                    let width = metres_per_pixel(camera, point)? * WIDTH_PX;
+                    let w = clip_w(camera, point);
+                    if w > f32::EPSILON {
+                        width_per_w = width / w;
+                    }
+                    Some(width)
+                }),
             None => unit.map(|unit| 2.0 * TUBE[0] * unit),
         };
         let shown = match (unit, width) {
@@ -367,7 +394,7 @@ fn place_lines(
                 // from the very end is none.
                 duty: if style.dashed { DUTY } else { 1.0 },
                 fade_from: if style.fades { FADE_FROM } else { 1.0 },
-                _padding: 0.0,
+                width_per_w,
             };
             // Touched only on a change, since touching a material re-uploads it.
             let stale = materials.get(&built.material).is_some_and(|material| {
@@ -376,6 +403,10 @@ fn place_lines(
                     || (style.dashed && line.dashes != wanted.dashes)
                     || line.duty != wanted.duty
                     || line.fade_from != wanted.fade_from
+                    // Steady while the projection is: it moves with the
+                    // viewport's size and the field of view, not the eye.
+                    || (line.width_per_w - wanted.width_per_w).abs()
+                        > 1e-4 * wanted.width_per_w.abs()
             });
             if stale {
                 if let Some(mut material) = materials.get_mut(&built.material) {
@@ -569,15 +600,11 @@ mod tests {
         assert!(halves[0].1.is_finite(), "{:?}", halves[0].1);
     }
 
-    /// A line whose origin is behind the camera, running out in front of it,
-    /// is drawn where it is seen; one wholly behind the camera hides.
-    #[test]
-    fn a_line_from_behind_the_camera_is_drawn_where_it_is_seen() {
+    /// A camera at the origin looking down +X, drawing 400 pixels a side.
+    fn camera(app: &mut App) -> Entity {
         use bevy::camera::{CameraProjection, ComputedCameraValues, RenderTargetInfo};
 
-        let mut app = app();
-        let camera = app
-            .world_mut()
+        app.world_mut()
             .spawn((
                 Camera {
                     computed: ComputedCameraValues {
@@ -594,10 +621,54 @@ mod tests {
                     },
                     ..default()
                 },
-                // At the origin, looking down +X.
                 Transform::IDENTITY.looking_to(Vec3::X, Vec3::Z),
             ))
+            .id()
+    }
+
+    /// A line's width on screen is the same all along it: its share of `w`
+    /// is the same wherever it is measured, so a line near the eye and one
+    /// far from it widen alike. A line with no camera keeps its mesh's width.
+    #[test]
+    fn a_lines_width_on_screen_holds_along_it() {
+        let mut app = app();
+        let camera = camera(&mut app);
+        let seen = AxisLine {
+            size: GizmoSize::World(1.0),
+            camera: Some(camera),
+            ..line(false)
+        };
+        let near = app
+            .world_mut()
+            .spawn((Transform::from_xyz(1.0, 0.0, 0.1), seen.clone()))
             .id();
+        let far = app
+            .world_mut()
+            .spawn((Transform::from_xyz(9.0, 0.5, 0.0), seen))
+            .id();
+        let unseen = app
+            .world_mut()
+            .spawn((Transform::from_xyz(2.0, 0.0, 0.0), line(false)))
+            .id();
+        app.update();
+        app.update();
+        let share = |entity: Entity| {
+            let built = app.world().get::<Built>(entity).unwrap();
+            let materials = app.world().resource::<Assets<AxisLineMaterial>>();
+            materials.get(&built.material).unwrap().line.width_per_w
+        };
+        let (near, far) = (share(near), share(far));
+        assert!(near > 0.0, "{near}");
+        assert!((near - far).abs() < 1e-4 * near, "{near} against {far}");
+        assert_eq!(share(unseen), 0.0);
+    }
+
+    /// A line whose origin is behind the camera, running out in front of it,
+    /// is drawn where it is seen; one wholly behind the camera hides.
+    #[test]
+    fn a_line_from_behind_the_camera_is_drawn_where_it_is_seen() {
+        let mut app = app();
+        let camera = camera(&mut app);
         let seen = |reach: f32| AxisLine {
             reach,
             size: GizmoSize::World(1.0),
