@@ -163,23 +163,27 @@ fn raw_text(text: String) -> Result<Box<serde_json::value::RawValue>, serde_json
 /// A JSON array whose elements are kept as the text they were written as.
 type RawArray = Vec<Box<serde_json::value::RawValue>>;
 
-/// Edits the object at `index` of the array `raw`, reading only that element
-/// as an object, so its siblings are carried over whatever they hold. An
-/// index past the end, or an element that is not an object, is left alone.
-fn edit_element(
+/// Edits the objects at `indices` of the array `raw`, reading the array once
+/// and writing it once however many it edits, and reading only those
+/// elements as objects, so their siblings are carried over whatever they
+/// hold. An index past the end, or an element that is not an object, is left
+/// alone.
+fn edit_elements(
     raw: &mut Box<serde_json::value::RawValue>,
-    index: usize,
-    edit: impl FnOnce(&mut RawObject) -> Result<(), serde_json::Error>,
+    indices: impl IntoIterator<Item = usize>,
+    mut edit: impl FnMut(usize, &mut RawObject) -> Result<(), serde_json::Error>,
 ) -> Result<(), serde_json::Error> {
     let mut elements: RawArray = serde_json::from_str(raw.get())?;
-    let Some(element) = elements.get_mut(index) else {
-        return Ok(());
-    };
-    let Ok(mut object) = serde_json::from_str::<RawObject>(element.get()) else {
-        return Ok(());
-    };
-    edit(&mut object)?;
-    *element = raw_text(serde_json::to_string(&object)?)?;
+    for index in indices {
+        let Some(element) = elements.get_mut(index) else {
+            continue;
+        };
+        let Ok(mut object) = serde_json::from_str::<RawObject>(element.get()) else {
+            continue;
+        };
+        edit(index, &mut object)?;
+        *element = raw_text(serde_json::to_string(&object)?)?;
+    }
     *raw = raw_text(serde_json::to_string(&elements)?)?;
     Ok(())
 }
@@ -215,67 +219,56 @@ fn rewrite(
     options: RepairOptions,
 ) -> Result<Vec<u8>, serde_json::Error> {
     let mut top: RawObject = serde_json::from_slice(original)?;
-    if options.node_transforms {
+    if options.node_transforms && !diagnosis.node_transforms.is_empty() {
         if let Some(nodes) = top.get_mut("nodes") {
-            for broken in &diagnosis.node_transforms {
-                edit_element(nodes, broken.node, |node| {
-                    for (field, is_broken) in [
-                        ("rotation", broken.rotation),
-                        ("translation", broken.translation),
-                        ("scale", broken.scale),
-                    ] {
-                        if !is_broken {
-                            continue;
+            let broken: std::collections::BTreeMap<usize, &BrokenNode> = diagnosis
+                .node_transforms
+                .iter()
+                .map(|b| (b.node, b))
+                .collect();
+            edit_elements(nodes, broken.keys().copied(), |index, node| {
+                let found = broken[&index];
+                for (field, is_broken) in [
+                    ("rotation", found.rotation),
+                    ("translation", found.translation),
+                    ("scale", found.scale),
+                ] {
+                    if !is_broken {
+                        continue;
+                    }
+                    match fixed["nodes"][index].get(field) {
+                        Some(value) => {
+                            node.insert(field.to_owned(), raw_text(serde_json::to_string(value)?)?);
                         }
-                        match fixed["nodes"][broken.node].get(field) {
-                            Some(value) => {
-                                node.insert(
-                                    field.to_owned(),
-                                    raw_text(serde_json::to_string(value)?)?,
-                                );
-                            }
-                            None => {
-                                node.remove(field);
-                            }
+                        None => {
+                            node.remove(field);
                         }
                     }
-                    Ok(())
-                })?;
-            }
+                }
+                Ok(())
+            })?;
         }
     }
-    if options.zero_vertex_colours {
+    if options.zero_vertex_colours && !diagnosis.zero_vertex_colours.is_empty() {
         if let Some(meshes) = top.get_mut("meshes") {
-            // Each mesh's primitives are read and written once, however many
-            // of them lose their colours.
+            // Each array, the meshes and each mesh's primitives, is read and
+            // written once, however many of its elements lose their colours.
             let mut by_mesh: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
             for found in &diagnosis.zero_vertex_colours {
                 by_mesh.entry(found.mesh).or_default().push(found.primitive);
             }
-            for (mesh, found) in by_mesh {
-                edit_element(meshes, mesh, |mesh| {
-                    let Some(primitives) = mesh.get_mut("primitives") else {
-                        return Ok(());
-                    };
-                    let mut elements: RawArray = serde_json::from_str(primitives.get())?;
-                    for primitive in found {
-                        let Some(element) = elements.get_mut(primitive) else {
-                            continue;
-                        };
-                        let Ok(mut object) = serde_json::from_str::<RawObject>(element.get())
-                        else {
-                            continue;
-                        };
-                        edit_field(&mut object, "attributes", |attributes| {
-                            attributes.remove("COLOR_0");
-                            Ok(())
-                        })?;
-                        *element = raw_text(serde_json::to_string(&object)?)?;
-                    }
-                    *primitives = raw_text(serde_json::to_string(&elements)?)?;
-                    Ok(())
-                })?;
-            }
+            edit_elements(meshes, by_mesh.keys().copied(), |index, mesh| {
+                let Some(primitives) = mesh.get_mut("primitives") else {
+                    return Ok(());
+                };
+                let found = by_mesh[&index].iter().copied();
+                edit_elements(primitives, found, |_, primitive| {
+                    edit_field(primitive, "attributes", |attributes| {
+                        attributes.remove("COLOR_0");
+                        Ok(())
+                    })
+                })
+            })?;
         }
     }
     serde_json::to_vec(&top)
