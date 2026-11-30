@@ -1,7 +1,8 @@
 //! Lines, arrows and markers a host draws in the scene, by keys of its own.
 //!
 //! An annotation marks something the scene shows — where a goal is against
-//! where the tip reached, a force at a foot, a point of contact — without
+//! where the tip reached, a force at a foot, a support polygon, the path a
+//! centre of mass took — without
 //! being part of any instance or taking the pointer. A host sets one under a
 //! key and removes it by key, through [`AnnotationCommands`], as it does a
 //! control; setting a key again replaces what it drew.
@@ -26,13 +27,25 @@
 //! gizmos, annotations draw over everything, are never picked and cast no
 //! shadow.
 //!
+//! **Any point can be dropped to the ground** (`ground`): its position in the
+//! driver's frame with Z set to 0. A polygon through a robot's feet, so
+//! dropped, is its support polygon however the feet lift; a marker on its
+//! body, its centre's projection on the floor.
+//!
+//! A path or a polygon is drawn through its points in order: a path as
+//! lines, closed or not; a polygon filled, translucent, and outlined. A
+//! polygon's points are taken to lie in one plane, as a ground polygon's do;
+//! its fill is a triangulation of their outline as that plane sees it.
+//!
 //! A mount on an instance that is not there, or not yet indexed, or an
 //! element it lacks, leaves its annotation hidden until it can be placed:
 //! a host can set an annotation before the robot it marks has loaded.
 
 use std::collections::HashMap;
 
+use bevy::asset::RenderAssetUsages;
 use bevy::light::NotShadowCaster;
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use serde::Deserialize;
 
@@ -112,7 +125,67 @@ pub enum Annotation {
         /// Its diameter; [`MARKER_SIZE`] when absent.
         #[serde(default)]
         size: Option<GizmoSize>,
+        /// Dropped to the ground ([module docs](self)).
+        #[serde(default)]
+        ground: bool,
     },
+    /// Lines through points in order, and back to the first when `closed`.
+    Path {
+        points: Vec<Mount>,
+        #[serde(default)]
+        closed: bool,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        dashed: bool,
+        /// Every point dropped to the ground ([module docs](self)).
+        #[serde(default)]
+        ground: bool,
+    },
+    /// An area within points in order, filled and outlined.
+    Polygon {
+        points: Vec<Mount>,
+        #[serde(default)]
+        color: Option<String>,
+        /// How opaque its fill is, from 0 to 1; [`POLYGON_FILL`] when absent.
+        #[serde(default = "polygon_fill")]
+        fill: f32,
+        /// Whether its edges are drawn as lines over the fill.
+        #[serde(default = "outlined")]
+        outline: bool,
+        /// Every point dropped to the ground ([module docs](self)).
+        #[serde(default)]
+        ground: bool,
+    },
+}
+
+/// How opaque a polygon's fill is when it gives none: enough to see, faint
+/// enough to see what stands in it.
+pub const POLYGON_FILL: f32 = 0.3;
+
+fn polygon_fill() -> f32 {
+    POLYGON_FILL
+}
+
+fn outlined() -> bool {
+    true
+}
+
+impl Annotation {
+    /// A path's or polygon's points, whether it closes, and whether its points
+    /// drop to the ground; `None` for the annotations drawn from one point.
+    fn outline(&self) -> Option<(&[Mount], bool, bool)> {
+        match self {
+            Annotation::Path {
+                points,
+                closed,
+                ground,
+                ..
+            } => Some((points, *closed, *ground)),
+            Annotation::Polygon { points, ground, .. } => Some((points, true, *ground)),
+            _ => None,
+        }
+    }
 }
 
 /// A host's instruction about one annotation.
@@ -154,6 +227,18 @@ struct Head;
 /// A marker's dot, under its root.
 #[derive(Component)]
 struct Dot;
+
+/// One edge of a path or a polygon, from its point at this index to the next,
+/// under its root.
+#[derive(Component)]
+struct Segment(usize);
+
+/// A polygon's fill, under its root, with the points its mesh was last built
+/// from.
+#[derive(Component, Default)]
+struct Fill {
+    built: Vec<Vec3>,
+}
 
 /// The meshes every arrow and marker share: a head at a gizmo unit of one,
 /// and a dot of radius one.
@@ -230,6 +315,7 @@ fn apply_commands(
     mut annotations: ResMut<Annotations>,
     shapes: Option<Res<Shapes>>,
     mut materials: ResMut<Assets<HandleMaterial>>,
+    mut meshes: ResMut<Assets<Mesh>>,
 ) {
     let Some(shapes) = shapes else {
         return;
@@ -245,7 +331,11 @@ fn apply_commands(
                 if let Some(root) = annotations.0.remove(&key) {
                     commands.entity(root).despawn();
                 }
-                let root = spawn(&mut commands, &shapes, &mut materials, annotation);
+                let root = if annotation.outline().is_some() {
+                    spawn_outline(&mut commands, &mut materials, &mut meshes, annotation)
+                } else {
+                    spawn(&mut commands, &shapes, &mut materials, annotation)
+                };
                 annotations.0.insert(key, root);
             }
         }
@@ -273,11 +363,14 @@ fn spawn(
         ),
         Annotation::Arrow { color, .. } => (colour(color), Some(LineStyle::SOLID)),
         Annotation::Marker { color, .. } => (colour(color), None),
+        Annotation::Path { .. } | Annotation::Polygon { .. } => {
+            unreachable!("paths and polygons are spawned by spawn_outline")
+        }
     };
     let shape = match &annotation {
-        Annotation::Line { .. } => None,
         Annotation::Arrow { .. } => Some((shapes.head.clone(), true)),
         Annotation::Marker { .. } => Some((shapes.dot.clone(), false)),
+        _ => None,
     };
     let mut root = commands.spawn((
         Annotated(annotation),
@@ -323,10 +416,186 @@ fn spawn(
     root
 }
 
+/// A line of an annotation, laid by [`place`]: its reach is set in metres each
+/// frame, and its width is a camera's pixels, or a gizmo tube's without one.
+fn line(colour: Color, dashed: bool) -> AxisLine {
+    AxisLine {
+        direction: Dir3::Y,
+        reach: 0.0,
+        both_ways: false,
+        size: GizmoSize::World(1.0),
+        camera: None,
+        colour,
+        style: LineStyle {
+            dashed,
+            ..LineStyle::SOLID
+        },
+    }
+}
+
+/// Spawns a path's or a polygon's edges, and a polygon's fill, hidden until
+/// first placed.
+fn spawn_outline(
+    commands: &mut Commands,
+    materials: &mut Assets<HandleMaterial>,
+    meshes: &mut Assets<Mesh>,
+    annotation: Annotation,
+) -> Entity {
+    let (edges, edge_colour, dashed, fill) = match &annotation {
+        Annotation::Path {
+            points,
+            closed,
+            color,
+            dashed,
+            ..
+        } => {
+            let n = points.len();
+            let edges = if *closed && n > 2 {
+                n
+            } else {
+                n.saturating_sub(1)
+            };
+            (edges, colour(color), *dashed, None)
+        }
+        Annotation::Polygon {
+            points,
+            color,
+            fill,
+            outline,
+            ..
+        } => {
+            let edges = if *outline { points.len() } else { 0 };
+            (
+                edges,
+                colour(color),
+                false,
+                Some((colour(color), fill.clamp(0.0, 1.0))),
+            )
+        }
+        _ => unreachable!("spawn_outline takes paths and polygons"),
+    };
+    let root = commands
+        .spawn((
+            Annotated(annotation),
+            Transform::default(),
+            Visibility::Hidden,
+        ))
+        .id();
+    for edge in 0..edges {
+        commands.spawn((
+            Segment(edge),
+            line(edge_colour, dashed),
+            Transform::default(),
+            Visibility::Hidden,
+            ChildOf(root),
+        ));
+    }
+    if let Some((colour, opacity)) = fill {
+        let material = materials.add(HandleMaterial {
+            handle: HandleUniform {
+                colour: LinearRgba::from(colour.with_alpha(colour.alpha() * opacity)).to_vec4(),
+            },
+        });
+        commands.spawn((
+            Mesh3d(meshes.add(polygon_mesh(&[]))),
+            MeshMaterial3d(material),
+            Fill::default(),
+            Transform::default(),
+            Visibility::Inherited,
+            GizmoPart,
+            NotShadowCaster,
+            Pickable::IGNORE,
+            ChildOf(root),
+        ));
+    }
+    root
+}
+
+/// A polygon's fill through `points`, in the world: their outline
+/// triangulated as the plane they lie in sees it.
+fn polygon_mesh(points: &[Vec3]) -> Mesh {
+    let (indices, normal) = triangulate(points);
+    Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, points.to_vec())
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![normal; points.len()])
+    .with_inserted_indices(Indices::U32(indices))
+}
+
+/// Triangles covering the outline through `points` in order, by clipping
+/// ears in the plane the points lie in, and that plane's normal. An outline
+/// that crosses itself has no ear left at some step; what is left of it is
+/// then fanned from its first point, which covers it if not exactly.
+fn triangulate(points: &[Vec3]) -> (Vec<u32>, Vec3) {
+    let n = points.len();
+    // Newell's normal: the outline's area vector, so its direction is the
+    // plane's and its sign says which way the outline winds.
+    let mut normal = Vec3::ZERO;
+    for i in 0..n {
+        let (a, b) = (points[i], points[(i + 1) % n]);
+        normal += Vec3::new(
+            (a.y - b.y) * (a.z + b.z),
+            (a.z - b.z) * (a.x + b.x),
+            (a.x - b.x) * (a.y + b.y),
+        );
+    }
+    if n < 3 || normal.length() <= LEAST {
+        return (Vec::new(), Vec3::Z);
+    }
+    let normal = normal.normalize();
+    // Seen from the side the outline winds counter-clockwise about.
+    let u = normal.any_orthonormal_vector();
+    let v = normal.cross(u);
+    let flat: Vec<Vec2> = points
+        .iter()
+        .map(|p| Vec2::new(p.dot(u), p.dot(v)))
+        .collect();
+    let cross = |o: Vec2, a: Vec2, b: Vec2| (a - o).perp_dot(b - o);
+    let inside = |p: Vec2, a: Vec2, b: Vec2, c: Vec2| {
+        cross(a, b, p) >= 0.0 && cross(b, c, p) >= 0.0 && cross(c, a, p) >= 0.0
+    };
+
+    let mut left: Vec<usize> = (0..n).collect();
+    let mut indices = Vec::with_capacity(3 * (n - 2));
+    while left.len() > 3 {
+        let m = left.len();
+        let ear = (0..m).find(|&k| {
+            let (a, b, c) = (left[(k + m - 1) % m], left[k], left[(k + 1) % m]);
+            let (pa, pb, pc) = (flat[a], flat[b], flat[c]);
+            cross(pa, pb, pc) > 0.0
+                && left
+                    .iter()
+                    .filter(|&&q| q != a && q != b && q != c)
+                    .all(|&q| !inside(flat[q], pa, pb, pc))
+        });
+        let Some(k) = ear else {
+            break;
+        };
+        let (a, b, c) = (left[(k + m - 1) % m], left[k], left[(k + 1) % m]);
+        indices.extend([a as u32, b as u32, c as u32]);
+        left.remove(k);
+    }
+    for k in 1..left.len().saturating_sub(1) {
+        indices.extend([left[0] as u32, left[k] as u32, left[k + 1] as u32]);
+    }
+    (indices, normal)
+}
+
 /// Where the nodes an element mount is on stand: any entity but an
 /// annotation's own, which [`place`] moves.
-type Nodes<'w, 's> =
-    Query<'w, 's, &'static GlobalTransform, (Without<Annotated>, Without<Head>, Without<Dot>)>;
+type Nodes<'w, 's> = Query<
+    'w,
+    's,
+    &'static GlobalTransform,
+    (
+        Without<Annotated>,
+        Without<Head>,
+        Without<Dot>,
+        Without<Segment>,
+    ),
+>;
 
 /// Where a mount is in the world this frame, and how it is turned; `None`
 /// while what it is on cannot be found.
@@ -375,8 +644,24 @@ fn place(
     >,
     mut parts: Query<
         (&mut Transform, &mut GlobalTransform, Has<Head>),
-        (Or<(With<Head>, With<Dot>)>, Without<Annotated>),
+        (
+            Or<(With<Head>, With<Dot>)>,
+            Without<Annotated>,
+            Without<Segment>,
+        ),
     >,
+    mut segments: Query<
+        (
+            &Segment,
+            &mut AxisLine,
+            &mut Transform,
+            &mut GlobalTransform,
+            &mut Visibility,
+        ),
+        Without<Annotated>,
+    >,
+    mut fills: Query<(&mut Fill, &Mesh3d)>,
+    mut meshes: ResMut<Assets<Mesh>>,
     nodes: Nodes,
     instances: Query<&EntityInstance>,
     index: Res<InstanceIndex>,
@@ -387,6 +672,7 @@ fn place(
             Without<Annotated>,
             Without<Head>,
             Without<Dot>,
+            Without<Segment>,
         ),
     >,
     default_frame: Res<DefaultDriverFrame>,
@@ -401,8 +687,69 @@ fn place(
         (GizmoSize::Pixels(_), None) => None,
     };
     let find = |mount: &Mount| locate(mount, &frame, &index, &instances, &nodes);
+    // A point in the world, dropped to the ground: Z set to 0 in the driver's
+    // frame.
+    let drop = |point: Vec3| {
+        let driver = frame.0 * point;
+        frame.0.inverse() * Vec3::new(driver.x, driver.y, 0.0)
+    };
+    let camera_entity = camera.map(|(entity, ..)| entity);
 
     for (annotated, mut transform, mut global, mut visibility, line, children) in &mut roots {
+        if let Some((mounts, closed, ground)) = annotated.0.outline() {
+            let points: Option<Vec<Vec3>> = mounts
+                .iter()
+                .map(|mount| find(mount).map(|(p, _)| if ground { drop(p) } else { p }))
+                .collect();
+            let Some(points) = points.filter(|points| points.len() >= 2) else {
+                visibility.set_if_neq(Visibility::Hidden);
+                continue;
+            };
+            visibility.set_if_neq(Visibility::Inherited);
+            // The root stays at the origin: its edges and fill are placed
+            // in the world.
+            transform.set_if_neq(Transform::IDENTITY);
+            global.set_if_neq(GlobalTransform::IDENTITY);
+            let n = points.len();
+            for child in children.into_iter().flatten() {
+                if let Ok((Segment(i), mut line, mut local, mut world, mut shown)) =
+                    segments.get_mut(*child)
+                {
+                    let (a, b) = (points[*i % n], points[(*i + 1) % n]);
+                    let along = b - a;
+                    let length = along.length();
+                    if length <= LEAST || (!closed && *i + 1 >= n) {
+                        shown.set_if_neq(Visibility::Hidden);
+                        continue;
+                    }
+                    shown.set_if_neq(Visibility::Inherited);
+                    let at = Transform::from_translation(a)
+                        .with_rotation(Quat::from_rotation_arc(Vec3::Y, along / length));
+                    local.set_if_neq(at);
+                    world.set_if_neq(GlobalTransform::from(at));
+                    if line.camera != camera_entity {
+                        line.camera = camera_entity;
+                    }
+                    if (line.reach - length).abs() > LEAST {
+                        line.reach = length;
+                    }
+                } else if let Ok((mut fill, mesh)) = fills.get_mut(*child) {
+                    let moved = fill.built.len() != n
+                        || fill
+                            .built
+                            .iter()
+                            .zip(&points)
+                            .any(|(a, b)| a.distance(*b) > LEAST);
+                    if moved {
+                        if let Some(mut mesh) = meshes.get_mut(&mesh.0) {
+                            *mesh = polygon_mesh(&points);
+                        }
+                        fill.built = points.clone();
+                    }
+                }
+            }
+            continue;
+        }
         // Where the root stands and which way its +Y runs, how far its line
         // reaches, and where its head or dot stands along it and how big.
         let placed: Option<(Vec3, Quat, f32, Option<(f32, f32)>)> = match &annotated.0 {
@@ -443,10 +790,14 @@ fn place(
                     )
                 })
             }),
-            Annotation::Marker { at, size, .. } => find(at).and_then(|(origin, _)| {
+            Annotation::Marker {
+                at, size, ground, ..
+            } => find(at).and_then(|(origin, _)| {
+                let origin = if *ground { drop(origin) } else { origin };
                 let diameter = measure(size.unwrap_or(MARKER_SIZE), origin)?;
                 Some((origin, Quat::IDENTITY, 0.0, Some((0.0, diameter / 2.0))))
             }),
+            Annotation::Path { .. } | Annotation::Polygon { .. } => None,
         };
 
         let Some((origin, turn, reach, part)) = placed else {
@@ -460,9 +811,8 @@ fn place(
         // parts below read it this frame.
         global.set_if_neq(GlobalTransform::from(at));
         if let Some(mut line) = line {
-            let camera = camera.map(|(entity, ..)| entity);
-            if line.camera != camera {
-                line.camera = camera;
+            if line.camera != camera_entity {
+                line.camera = camera_entity;
             }
             if (line.reach - reach).abs() > LEAST {
                 line.reach = reach;
@@ -685,6 +1035,7 @@ mod tests {
                 at: foot(),
                 color: None,
                 size: Some(GizmoSize::World(0.05)),
+                ground: false,
             },
         );
         app.update();
@@ -723,6 +1074,147 @@ mod tests {
         app.update();
         assert!(app.world().get_entity(second).is_err());
         assert!(app.world().resource::<Annotations>().get("k").is_none());
+    }
+
+    /// Each edge's start and reach, in edge order.
+    fn edges(app: &mut App, key: &str) -> Vec<(Vec3, f32, bool)> {
+        let root = root(app, key);
+        let mut edges: Vec<(usize, Vec3, f32, bool)> = app
+            .world_mut()
+            .query::<(&Segment, &Transform, &AxisLine, &Visibility, &ChildOf)>()
+            .iter(app.world())
+            .filter(|(.., parent)| parent.parent() == root)
+            .map(|(Segment(i), at, line, shown, _)| {
+                (*i, at.translation, line.reach, *shown != Visibility::Hidden)
+            })
+            .collect();
+        edges.sort_by_key(|e| e.0);
+        edges.into_iter().map(|(_, a, r, s)| (a, r, s)).collect()
+    }
+
+    fn path(points: &[[f32; 3]], closed: bool) -> Annotation {
+        Annotation::Path {
+            points: points.iter().map(|p| world(*p)).collect(),
+            closed,
+            color: None,
+            dashed: false,
+            ground: false,
+        }
+    }
+
+    #[test]
+    fn a_path_runs_through_its_points_and_closes_when_asked() {
+        let mut app = app();
+        let corners = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]];
+        set(&mut app, "open", path(&corners, false));
+        set(&mut app, "closed", path(&corners, true));
+        app.update();
+        let open = edges(&mut app, "open");
+        assert_eq!(open.len(), 2);
+        assert!(open[0].0.abs_diff_eq(Vec3::ZERO, 1e-6) && (open[0].1 - 1.0).abs() < 1e-6);
+        assert!(open[1].0.abs_diff_eq(Vec3::X, 1e-6) && (open[1].1 - 1.0).abs() < 1e-6);
+        let closed = edges(&mut app, "closed");
+        assert_eq!(closed.len(), 3);
+        assert!((closed[2].1 - 2f32.sqrt()).abs() < 1e-6);
+        assert!(closed.iter().all(|e| e.2));
+    }
+
+    #[test]
+    fn grounded_points_drop_to_the_floor_as_their_element_moves() {
+        let mut app = app();
+        let node = robot(&mut app, Transform::from_xyz(1.0, 0.0, 0.5));
+        set(
+            &mut app,
+            "support",
+            Annotation::Polygon {
+                points: vec![world([0.0, 0.0, 0.0]), foot(), world([0.0, 1.0, 0.0])],
+                color: None,
+                fill: POLYGON_FILL,
+                outline: true,
+                ground: true,
+            },
+        );
+        set(
+            &mut app,
+            "centre",
+            Annotation::Marker {
+                at: foot(),
+                color: None,
+                size: Some(GizmoSize::World(0.05)),
+                ground: true,
+            },
+        );
+        app.update();
+        let mut fill = app.world_mut().query::<(&Fill, &Mesh3d)>();
+        let (built, mesh) = {
+            let (fill, mesh) = fill.single(app.world()).unwrap();
+            (fill.built.clone(), mesh.0.clone())
+        };
+        assert!(
+            built[1].abs_diff_eq(Vec3::X, 1e-6),
+            "the foot, dropped: {built:?}"
+        );
+        let indices = app
+            .world()
+            .resource::<Assets<Mesh>>()
+            .get(&mesh)
+            .unwrap()
+            .indices()
+            .unwrap()
+            .len();
+        assert_eq!(indices, 3);
+        let marker = app
+            .world()
+            .get::<Transform>(root(&app, "centre"))
+            .unwrap()
+            .translation;
+        assert!(marker.abs_diff_eq(Vec3::X, 1e-6));
+
+        // The foot moves: the fill is rebuilt where it now drops.
+        app.world_mut()
+            .get_mut::<Transform>(node)
+            .unwrap()
+            .translation = Vec3::new(2.0, 0.0, 0.3);
+        app.update();
+        let (fill, _) = fill.single(app.world()).unwrap();
+        assert!(fill.built[1].abs_diff_eq(Vec3::X * 2.0, 1e-6));
+    }
+
+    #[test]
+    fn a_concave_outline_is_covered_by_its_own_triangles() {
+        // A U, 3 by 2 with a 1 by 1 notch in the top, area 5. A fan from its
+        // first corner would reach across the notch and cover more.
+        let points = [
+            [0.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [3.0, 2.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ]
+        .map(Vec3::from);
+        let covered = |points: &[Vec3], indices: &[u32]| -> f32 {
+            indices
+                .chunks(3)
+                .map(|t| {
+                    let [a, b, c] = [t[0], t[1], t[2]].map(|i| points[i as usize]);
+                    (b - a).cross(c - a).length() / 2.0
+                })
+                .sum()
+        };
+        let (indices, normal) = triangulate(&points);
+        assert_eq!(indices.len(), 3 * (points.len() - 2));
+        assert!(normal.abs_diff_eq(Vec3::Z, 1e-6));
+        let area = covered(&points, &indices);
+        assert!((area - 5.0).abs() < 1e-5, "covers {area}");
+        // Wound the other way, the same outline covers the same, facing down.
+        let mut reversed = points;
+        reversed.reverse();
+        let (indices, normal) = triangulate(&reversed);
+        assert!((covered(&reversed, &indices) - 5.0).abs() < 1e-5);
+        assert!(normal.abs_diff_eq(Vec3::NEG_Z, 1e-6));
     }
 
     #[test]
