@@ -17,7 +17,7 @@
 //! the entity's position and turn but not its scale.
 
 use bevy::asset::{embedded_asset, embedded_path, AssetPath};
-use bevy::camera::visibility::VisibilitySystems;
+use bevy::camera::visibility::{NoFrustumCulling, VisibilitySystems};
 use bevy::camera::CameraUpdateSystems;
 use bevy::light::NotShadowCaster;
 use bevy::mesh::{CylinderAnchor, CylinderMeshBuilder, MeshVertexBufferLayoutRef};
@@ -267,6 +267,10 @@ fn build_lines(
                 MeshMaterial3d(material.clone()),
                 Transform::default(),
                 Visibility::Hidden,
+                // The shader widens the tube by distance from the eye, past
+                // the bounds of the mesh as placed, so near the edge of the
+                // view those bounds can fall outside it while the line shows.
+                NoFrustumCulling,
                 GizmoPart,
                 NotShadowCaster,
                 Pickable::IGNORE,
