@@ -573,7 +573,9 @@ fn triangulate(points: &[Vec3]) -> (Vec<u32>, Vec3) {
             (a.x - b.x) * (a.y + b.y),
         );
     }
-    if n < 3 || normal.length() <= LEAST {
+    // Its length is twice the outline's area, so this keeps any outline
+    // bigger than a square micrometre and drops only one with no area.
+    if n < 3 || normal.length() <= LEAST * LEAST {
         return (Vec::new(), Vec3::Z);
     }
     let normal = normal.normalize();
@@ -1330,6 +1332,15 @@ mod tests {
         ]
         .map(Vec3::from);
         assert!((covered(&collinear) - 2.0).abs() < 1e-5);
+        // A half-millimetre square still has its fill.
+        let small = [
+            [0.0, 0.0, 0.0],
+            [0.0005, 0.0, 0.0],
+            [0.0005, 0.0005, 0.0],
+            [0.0, 0.0005, 0.0],
+        ]
+        .map(Vec3::from);
+        assert!((covered(&small) - 2.5e-7).abs() < 1e-10);
     }
 
     #[test]
