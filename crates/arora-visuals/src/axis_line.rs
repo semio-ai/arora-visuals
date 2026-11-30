@@ -288,6 +288,38 @@ fn drop_lines(
     }
 }
 
+/// Where a line's width in pixels is measured: at its origin, or, with the
+/// origin behind the camera, midway along the first half that comes out in
+/// front of it, so a line running past the eye is drawn where it is seen
+/// rather than hidden whole. `None` when none of it is in front.
+fn measured_at(
+    (camera, eye): (&Camera, &GlobalTransform),
+    origin: Vec3,
+    ends: impl IntoIterator<Item = Vec3>,
+) -> Option<Vec3> {
+    let seen = |point: Vec3| camera.world_to_viewport(eye, point).is_ok();
+    if seen(origin) {
+        return Some(origin);
+    }
+    ends.into_iter()
+        .filter(|&end| seen(end))
+        .map(|end| {
+            // Where the half comes out past the near plane, to well under a
+            // millimetre on any line a scene would draw.
+            let (mut behind, mut before) = (origin, end);
+            for _ in 0..24 {
+                let middle = (behind + before) / 2.0;
+                if seen(middle) {
+                    before = middle;
+                } else {
+                    behind = middle;
+                }
+            }
+            (before + end) / 2.0
+        })
+        .next()
+}
+
 /// Lays each line's halves along it at its reach and width, and sets its
 /// dashes and colour.
 fn place_lines(
@@ -305,7 +337,19 @@ fn place_lines(
             (GizmoSize::Pixels(_), None) => None,
         };
         let width = match camera {
-            Some(camera) => metres_per_pixel(camera, origin).map(|metres| metres * WIDTH_PX),
+            Some(camera) => unit
+                .and_then(|unit| {
+                    let signs: &[f32] = if line.both_ways { &[1.0, -1.0] } else { &[1.0] };
+                    let ends = signs.iter().filter_map(|sign| {
+                        let axis = at
+                            .affine()
+                            .transform_vector3(line.direction.as_vec3() * sign);
+                        Some(origin + axis.try_normalize()? * line.reach * unit)
+                    });
+                    measured_at(camera, origin, ends)
+                })
+                .and_then(|point| metres_per_pixel(camera, point))
+                .map(|metres| metres * WIDTH_PX),
             None => unit.map(|unit| 2.0 * TUBE[0] * unit),
         };
         let shown = match (unit, width) {
@@ -523,6 +567,63 @@ mod tests {
         assert_eq!(halves.len(), 1);
         assert_eq!(halves[0].0, Visibility::Hidden);
         assert!(halves[0].1.is_finite(), "{:?}", halves[0].1);
+    }
+
+    /// A line whose origin is behind the camera, running out in front of it,
+    /// is drawn where it is seen; one wholly behind the camera hides.
+    #[test]
+    fn a_line_from_behind_the_camera_is_drawn_where_it_is_seen() {
+        use bevy::camera::{CameraProjection, ComputedCameraValues, RenderTargetInfo};
+
+        let mut app = app();
+        let camera = app
+            .world_mut()
+            .spawn((
+                Camera {
+                    computed: ComputedCameraValues {
+                        clip_from_view: PerspectiveProjection {
+                            aspect_ratio: 1.0,
+                            ..default()
+                        }
+                        .get_clip_from_view(),
+                        target_info: Some(RenderTargetInfo {
+                            physical_size: UVec2::splat(400),
+                            scale_factor: 1.0,
+                        }),
+                        ..default()
+                    },
+                    ..default()
+                },
+                // At the origin, looking down +X.
+                Transform::IDENTITY.looking_to(Vec3::X, Vec3::Z),
+            ))
+            .id();
+        let seen = |reach: f32| AxisLine {
+            reach,
+            size: GizmoSize::World(1.0),
+            camera: Some(camera),
+            ..line(false)
+        };
+        // From a metre behind the eye, out to three in front.
+        let entity = app
+            .world_mut()
+            .spawn((Transform::from_xyz(-1.0, 0.2, 0.0), seen(4.0)))
+            .id();
+        app.update();
+        app.update();
+        let visibility = |app: &mut App| {
+            let world = app.world_mut();
+            world
+                .query::<(&Half, &Visibility)>()
+                .iter(world)
+                .map(|(_, visibility)| *visibility)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(visibility(&mut app), [Visibility::Inherited]);
+        // Ending half a metre behind the eye: none of it is seen.
+        app.world_mut().entity_mut(entity).insert(seen(0.5));
+        app.update();
+        assert_eq!(visibility(&mut app), [Visibility::Hidden]);
     }
 
     /// A scaled entity's line keeps its reach, however unevenly it is
