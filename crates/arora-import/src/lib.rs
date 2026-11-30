@@ -203,15 +203,24 @@ fn rewrite(
     if options.zero_vertex_colours && !diagnosis.zero_vertex_colours.is_empty() {
         if let Some(meshes) = top.get("meshes") {
             let mut meshes: Vec<RawObject> = serde_json::from_str(meshes.get())?;
+            // Each mesh's primitives are read and written once, however many
+            // of them lose their colours.
+            let mut by_mesh: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
             for found in &diagnosis.zero_vertex_colours {
-                let Some(mesh) = meshes.get_mut(found.mesh) else {
+                by_mesh.entry(found.mesh).or_default().push(found.primitive);
+            }
+            for (index, found) in by_mesh {
+                let Some(mesh) = meshes.get_mut(index) else {
                     continue;
                 };
                 let Some(primitives) = mesh.get("primitives") else {
                     continue;
                 };
                 let mut primitives: Vec<RawObject> = serde_json::from_str(primitives.get())?;
-                if let Some(primitive) = primitives.get_mut(found.primitive) {
+                for primitive in found {
+                    let Some(primitive) = primitives.get_mut(primitive) else {
+                        continue;
+                    };
                     if let Some(attributes) = primitive.get("attributes") {
                         let mut attributes: RawObject = serde_json::from_str(attributes.get())?;
                         attributes.remove("COLOR_0");
