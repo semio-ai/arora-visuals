@@ -43,6 +43,35 @@ pub struct AxisLine {
     pub size: GizmoSize,
     pub camera: Option<Entity>,
     pub colour: Color,
+    pub style: LineStyle,
+}
+
+/// How a line is drawn: a guide's dashes that trail off, or an annotation's
+/// solid stroke.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineStyle {
+    /// In dashes counted out from the origin, or solid.
+    pub dashed: bool,
+    /// Fading out over the outer half of its reach, or stopping at its end.
+    pub fades: bool,
+    /// How much of its colour's alpha it is drawn with.
+    pub opacity: f32,
+}
+
+impl LineStyle {
+    /// A guide: dashed, fading, fainter than a handle.
+    pub const GUIDE: Self = Self {
+        dashed: true,
+        fades: true,
+        opacity: OPACITY,
+    };
+    /// A line that marks something itself: solid, ending where it ends, in
+    /// its full colour.
+    pub const SOLID: Self = Self {
+        dashed: false,
+        fades: false,
+        opacity: 1.0,
+    };
 }
 
 /// How wide a line is on screen, in logical pixels, when a camera is given.
@@ -58,7 +87,7 @@ const DUTY: f32 = 0.5;
 /// reach: the outer half trails off to nothing.
 const FADE_FROM: f32 = 0.5;
 
-/// How much fainter than its colour a line is drawn.
+/// How much fainter than its colour a guide is drawn.
 const OPACITY: f32 = 0.6;
 
 #[derive(ShaderType, Clone, Debug, Default)]
@@ -276,17 +305,24 @@ fn place_lines(
         };
 
         if shown.is_some() {
-            let faint = line.colour.with_alpha(line.colour.alpha() * OPACITY);
+            let style = line.style;
+            let faint = line.colour.with_alpha(line.colour.alpha() * style.opacity);
             let wanted = AxisLineUniform {
                 colour: LinearRgba::from(faint).to_vec4(),
                 dashes: line.reach / DASH_PERIOD,
-                duty: DUTY,
-                fade_from: FADE_FROM,
+                // A dash the whole period long is a solid line, and a fade
+                // from the very end is none.
+                duty: if style.dashed { DUTY } else { 1.0 },
+                fade_from: if style.fades { FADE_FROM } else { 1.0 },
                 _padding: 0.0,
             };
             // Touched only on a change, since touching a material re-uploads it.
             let stale = materials.get(&built.material).is_some_and(|material| {
-                material.line.colour != wanted.colour || material.line.dashes != wanted.dashes
+                let line = &material.line;
+                line.colour != wanted.colour
+                    || (style.dashed && line.dashes != wanted.dashes)
+                    || line.duty != wanted.duty
+                    || line.fade_from != wanted.fade_from
             });
             if stale {
                 if let Some(mut material) = materials.get_mut(&built.material) {
@@ -360,6 +396,7 @@ mod tests {
             size: GizmoSize::World(0.25),
             camera: None,
             colour: Color::WHITE,
+            style: LineStyle::GUIDE,
         }
     }
 

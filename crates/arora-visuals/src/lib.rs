@@ -62,6 +62,8 @@
 #[cfg(feature = "view")]
 pub mod active_area;
 #[cfg(feature = "view")]
+pub mod annotation;
+#[cfg(feature = "view")]
 pub mod axes;
 #[cfg(feature = "view")]
 pub mod axis_line;

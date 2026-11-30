@@ -547,6 +547,7 @@ mod tests {
                 size: GizmoSize::World(1.0),
                 camera: Some(camera),
                 colour: Color::WHITE,
+                style: crate::axis_line::LineStyle::GUIDE,
             })
             .id();
         let half = part(&mut app, line, Kind::Half);

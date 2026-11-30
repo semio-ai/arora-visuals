@@ -80,7 +80,7 @@ use bevy::render::render_resource::{
 };
 use bevy::shader::ShaderRef;
 
-use crate::axis_line::{AxisLine, AxisLinePlugin, AxisLineSystems};
+use crate::axis_line::{AxisLine, AxisLinePlugin, AxisLineSystems, LineStyle};
 use crate::joint_gizmo::{
     distance as joint_distance, dragged, reach as joint_reach, take, value_of, JointDrag,
     JointGizmo, JointHeld, JointReach, Rest,
@@ -500,6 +500,13 @@ pub struct GizmoPart;
 pub(crate) const SHAFT_LENGTH: f32 = 0.8;
 pub(crate) const CONE_LENGTH: f32 = 0.2;
 pub(crate) const CONE_RADIUS: f32 = 0.05;
+/// An arrow's head: a cone along +Y standing on its base at the origin, so it
+/// sits on the end of a shaft. A gizmo's arrows and an annotation's are drawn
+/// with this one shape, so the two never look like different arrows.
+pub(crate) fn arrow_head(radius: f32, height: f32) -> Mesh {
+    Mesh::from(Cone { radius, height }).translated_by(Vec3::Y * height / 2.0)
+}
+
 /// A ring's radius, in units of the gizmo's size; public so a host can place
 /// things — a label, say — clear of a ring.
 pub const RING_RADIUS: f32 = 0.65;
@@ -900,14 +907,7 @@ fn build_parts(
                         // base, not its middle, is at the piece's origin.
                         [0.0, GROW].map(|grow| {
                             let scale = (CONE_RADIUS + grow) / CONE_RADIUS;
-                            let height = CONE_LENGTH * scale;
-                            meshes.add(
-                                Mesh::from(Cone {
-                                    radius: CONE_RADIUS * scale,
-                                    height,
-                                })
-                                .translated_by(Vec3::Y * height / 2.0),
-                            )
+                            meshes.add(arrow_head(CONE_RADIUS * scale, CONE_LENGTH * scale))
                         }),
                         look,
                         false,
@@ -2067,6 +2067,7 @@ fn place_parts(
             size: gizmo.size,
             camera: Some(gizmo.camera),
             colour: gizmo.colours[axis].with_alpha(gizmo.colours[axis].alpha() * gizmo.opacity),
+            style: LineStyle::GUIDE,
         };
         let mut present = Vec::new();
         for (guide, axis, parent, mut shown, mut guide_global) in &mut guides {
