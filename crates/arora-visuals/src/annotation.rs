@@ -48,6 +48,7 @@ use bevy::camera::visibility::NoFrustumCulling;
 use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
+use bevy::window::RequestRedraw;
 use serde::Deserialize;
 
 use crate::axis_line::{AxisLine, AxisLinePlugin, AxisLineSystems, LineStyle};
@@ -292,6 +293,7 @@ impl Plugin for AnnotationPlugin {
 fn add_systems(app: &mut App) {
     app.init_resource::<AnnotationCommands>()
         .init_resource::<Annotations>()
+        .add_message::<RequestRedraw>()
         .init_resource::<DefaultDriverFrame>()
         .add_systems(Startup, make_shapes)
         .add_systems(Update, apply_commands)
@@ -331,10 +333,16 @@ fn apply_commands(
     shapes: Option<Res<Shapes>>,
     mut materials: ResMut<Assets<HandleMaterial>>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let Some(shapes) = shapes else {
         return;
     };
+    // A host that draws only when asked is asked, so a set or a removal shows
+    // without waiting for something else to move.
+    if !pending.0.is_empty() {
+        redraw.write(RequestRedraw);
+    }
     for command in std::mem::take(&mut pending.0) {
         match command {
             AnnotationCommand::Remove { key } => {
@@ -1241,6 +1249,22 @@ mod tests {
         let (indices, normal) = triangulate(&reversed);
         assert!((covered(&reversed, &indices) - 5.0).abs() < 1e-5);
         assert!(normal.abs_diff_eq(Vec3::NEG_Z, 1e-6));
+    }
+
+    #[test]
+    fn a_command_asks_for_a_frame() {
+        let mut app = app();
+        app.update();
+        let asked = |app: &App| {
+            app.world()
+                .resource::<Messages<RequestRedraw>>()
+                .iter_current_update_messages()
+                .count()
+        };
+        assert_eq!(asked(&app), 0);
+        set(&mut app, "l", line(world([0.0; 3]), world([1.0, 0.0, 0.0])));
+        app.update();
+        assert_eq!(asked(&app), 1);
     }
 
     #[test]
