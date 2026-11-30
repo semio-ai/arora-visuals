@@ -33,6 +33,7 @@ use std::collections::{HashMap, HashSet};
 
 use bevy::asset::{embedded_asset, embedded_path, AssetPath};
 use bevy::camera::visibility::RenderLayers;
+use bevy::camera::visibility::VisibilitySystems;
 use bevy::camera::{CameraUpdateSystems, ImageRenderTarget, RenderTarget};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::light::{NotShadowCaster, NotShadowReceiver};
@@ -217,7 +218,12 @@ impl Plugin for OutlinePlugin {
         .add_systems(
             PostUpdate,
             (
-                sync_mask.after(FramingSystems).before(CameraUpdateSystems),
+                // The overlay is shown or hidden here, before visibility
+                // propagates, so it changes in the frame its selection does.
+                sync_mask
+                    .after(FramingSystems)
+                    .before(CameraUpdateSystems)
+                    .before(VisibilitySystems::VisibilityPropagate),
                 fit_overlay
                     .after(CameraUpdateSystems)
                     .after(TransformSystems::Propagate),

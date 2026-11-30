@@ -17,6 +17,8 @@
 //! the entity's position and turn but not its scale.
 
 use bevy::asset::{embedded_asset, embedded_path, AssetPath};
+use bevy::camera::visibility::{NoFrustumCulling, VisibilitySystems};
+use bevy::camera::CameraUpdateSystems;
 use bevy::light::NotShadowCaster;
 use bevy::mesh::{CylinderAnchor, CylinderMeshBuilder, MeshVertexBufferLayoutRef};
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
@@ -43,6 +45,35 @@ pub struct AxisLine {
     pub size: GizmoSize,
     pub camera: Option<Entity>,
     pub colour: Color,
+    pub style: LineStyle,
+}
+
+/// How a line is drawn: a guide's dashes that trail off, or an annotation's
+/// solid stroke.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineStyle {
+    /// In dashes counted out from the origin, or solid.
+    pub dashed: bool,
+    /// Fading out over the outer half of its reach, or stopping at its end.
+    pub fades: bool,
+    /// How much of its colour's alpha it is drawn with.
+    pub opacity: f32,
+}
+
+impl LineStyle {
+    /// A guide: dashed, fading, fainter than a handle.
+    pub const GUIDE: Self = Self {
+        dashed: true,
+        fades: true,
+        opacity: OPACITY,
+    };
+    /// A line that marks something itself: solid, ending where it ends, in
+    /// its full colour.
+    pub const SOLID: Self = Self {
+        dashed: false,
+        fades: false,
+        opacity: 1.0,
+    };
 }
 
 /// How wide a line is on screen, in logical pixels, when a camera is given.
@@ -58,7 +89,7 @@ const DUTY: f32 = 0.5;
 /// reach: the outer half trails off to nothing.
 const FADE_FROM: f32 = 0.5;
 
-/// How much fainter than its colour a line is drawn.
+/// How much fainter than its colour a guide is drawn.
 const OPACITY: f32 = 0.6;
 
 #[derive(ShaderType, Clone, Debug, Default)]
@@ -67,7 +98,10 @@ pub struct AxisLineUniform {
     pub dashes: f32,
     pub duty: f32,
     pub fade_from: f32,
-    pub _padding: f32,
+    /// The line's width at each point as a share of the clip-space `w`
+    /// there, so its width on screen is the same all along it; zero to keep
+    /// the width the mesh is placed at, in metres.
+    pub width_per_w: f32,
 }
 
 /// A line's material: one flat colour in dashes, never hidden; see
@@ -79,6 +113,12 @@ pub struct AxisLineMaterial {
 }
 
 impl Material for AxisLineMaterial {
+    fn vertex_shader() -> ShaderRef {
+        ShaderRef::Path(
+            AssetPath::from_path_buf(embedded_path!("axis_line.wesl")).with_source("embedded"),
+        )
+    }
+
     fn fragment_shader() -> ShaderRef {
         ShaderRef::Path(
             AssetPath::from_path_buf(embedded_path!("axis_line.wesl")).with_source("embedded"),
@@ -161,7 +201,14 @@ impl Plugin for AxisLinePlugin {
             (drop_lines, build_lines, place_lines)
                 .chain()
                 .in_set(AxisLineSystems)
-                .after(TransformSystems::Propagate),
+                .after(TransformSystems::Propagate)
+                // A width in pixels is measured through the camera's
+                // projection, which is brought to this frame's viewport there.
+                .after(CameraUpdateSystems)
+                // A half shown or hidden here is seen so in this frame: with
+                // a frame drawn only on request, a change left for the next
+                // one may not be drawn at all.
+                .before(VisibilitySystems::VisibilityPropagate),
         );
     }
 }
@@ -220,6 +267,10 @@ fn build_lines(
                 MeshMaterial3d(material.clone()),
                 Transform::default(),
                 Visibility::Hidden,
+                // The shader widens the tube by distance from the eye, past
+                // the bounds of the mesh as placed, so near the edge of the
+                // view those bounds can fall outside it while the line shows.
+                NoFrustumCulling,
                 GizmoPart,
                 NotShadowCaster,
                 Pickable::IGNORE,
@@ -250,6 +301,45 @@ fn drop_lines(
     }
 }
 
+/// Where a line's width in pixels is measured: at its origin, or, with the
+/// origin behind the camera, midway along the first half that comes out in
+/// front of it, so a line running past the eye is drawn where it is seen
+/// rather than hidden whole. `None` when none of it is in front.
+fn measured_at(
+    (camera, eye): (&Camera, &GlobalTransform),
+    origin: Vec3,
+    ends: impl IntoIterator<Item = Vec3>,
+) -> Option<Vec3> {
+    let seen = |point: Vec3| camera.world_to_viewport(eye, point).is_ok();
+    if seen(origin) {
+        return Some(origin);
+    }
+    ends.into_iter()
+        .filter(|&end| seen(end))
+        .map(|end| {
+            // Where the half comes out past the near plane, to well under a
+            // millimetre on any line a scene would draw.
+            let (mut behind, mut before) = (origin, end);
+            for _ in 0..24 {
+                let middle = (behind + before) / 2.0;
+                if seen(middle) {
+                    before = middle;
+                } else {
+                    behind = middle;
+                }
+            }
+            (before + end) / 2.0
+        })
+        .next()
+}
+
+/// The clip-space `w` of `point` through `camera`: its depth in front of the
+/// eye under perspective, one under an orthographic projection.
+fn clip_w((camera, eye): (&Camera, &GlobalTransform), point: Vec3) -> f32 {
+    let view = eye.to_matrix().inverse() * point.extend(1.0);
+    (camera.clip_from_view() * view).w
+}
+
 /// Lays each line's halves along it at its reach and width, and sets its
 /// dashes and colour.
 fn place_lines(
@@ -266,8 +356,31 @@ fn place_lines(
             (size, Some(camera)) => unit_size(size, camera, origin),
             (GizmoSize::Pixels(_), None) => None,
         };
+        // The width in pixels holds along the whole line, not only where it is
+        // measured: under perspective a point's metres per pixel go as its
+        // clip-space `w`, so the shader widens the tube by `w`, at the share
+        // of it measured here.
+        let mut width_per_w = 0.0;
         let width = match camera {
-            Some(camera) => metres_per_pixel(camera, origin).map(|metres| metres * WIDTH_PX),
+            Some(camera) => unit
+                .and_then(|unit| {
+                    let signs: &[f32] = if line.both_ways { &[1.0, -1.0] } else { &[1.0] };
+                    let ends = signs.iter().filter_map(|sign| {
+                        let axis = at
+                            .affine()
+                            .transform_vector3(line.direction.as_vec3() * sign);
+                        Some(origin + axis.try_normalize()? * line.reach * unit)
+                    });
+                    measured_at(camera, origin, ends)
+                })
+                .and_then(|point| {
+                    let width = metres_per_pixel(camera, point)? * WIDTH_PX;
+                    let w = clip_w(camera, point);
+                    if w > f32::EPSILON {
+                        width_per_w = width / w;
+                    }
+                    Some(width)
+                }),
             None => unit.map(|unit| 2.0 * TUBE[0] * unit),
         };
         let shown = match (unit, width) {
@@ -276,17 +389,28 @@ fn place_lines(
         };
 
         if shown.is_some() {
-            let faint = line.colour.with_alpha(line.colour.alpha() * OPACITY);
+            let style = line.style;
+            let faint = line.colour.with_alpha(line.colour.alpha() * style.opacity);
             let wanted = AxisLineUniform {
                 colour: LinearRgba::from(faint).to_vec4(),
                 dashes: line.reach / DASH_PERIOD,
-                duty: DUTY,
-                fade_from: FADE_FROM,
-                _padding: 0.0,
+                // A dash the whole period long is a solid line, and a fade
+                // from the very end is none.
+                duty: if style.dashed { DUTY } else { 1.0 },
+                fade_from: if style.fades { FADE_FROM } else { 1.0 },
+                width_per_w,
             };
             // Touched only on a change, since touching a material re-uploads it.
             let stale = materials.get(&built.material).is_some_and(|material| {
-                material.line.colour != wanted.colour || material.line.dashes != wanted.dashes
+                let line = &material.line;
+                line.colour != wanted.colour
+                    || (style.dashed && line.dashes != wanted.dashes)
+                    || line.duty != wanted.duty
+                    || line.fade_from != wanted.fade_from
+                    // Steady while the projection is: it moves with the
+                    // viewport's size and the field of view, not the eye.
+                    || (line.width_per_w - wanted.width_per_w).abs()
+                        > 1e-4 * wanted.width_per_w.abs()
             });
             if stale {
                 if let Some(mut material) = materials.get_mut(&built.material) {
@@ -360,6 +484,7 @@ mod tests {
             size: GizmoSize::World(0.25),
             camera: None,
             colour: Color::WHITE,
+            style: LineStyle::GUIDE,
         }
     }
 
@@ -477,6 +602,103 @@ mod tests {
         assert_eq!(halves.len(), 1);
         assert_eq!(halves[0].0, Visibility::Hidden);
         assert!(halves[0].1.is_finite(), "{:?}", halves[0].1);
+    }
+
+    /// A camera at the origin looking down +X, drawing 400 pixels a side.
+    fn camera(app: &mut App) -> Entity {
+        use bevy::camera::{CameraProjection, ComputedCameraValues, RenderTargetInfo};
+
+        app.world_mut()
+            .spawn((
+                Camera {
+                    computed: ComputedCameraValues {
+                        clip_from_view: PerspectiveProjection {
+                            aspect_ratio: 1.0,
+                            ..default()
+                        }
+                        .get_clip_from_view(),
+                        target_info: Some(RenderTargetInfo {
+                            physical_size: UVec2::splat(400),
+                            scale_factor: 1.0,
+                        }),
+                        ..default()
+                    },
+                    ..default()
+                },
+                Transform::IDENTITY.looking_to(Vec3::X, Vec3::Z),
+            ))
+            .id()
+    }
+
+    /// A line's width on screen is the same all along it: its share of `w`
+    /// is the same wherever it is measured, so a line near the eye and one
+    /// far from it widen alike. A line with no camera keeps its mesh's width.
+    #[test]
+    fn a_lines_width_on_screen_holds_along_it() {
+        let mut app = app();
+        let camera = camera(&mut app);
+        let seen = AxisLine {
+            size: GizmoSize::World(1.0),
+            camera: Some(camera),
+            ..line(false)
+        };
+        let near = app
+            .world_mut()
+            .spawn((Transform::from_xyz(1.0, 0.0, 0.1), seen.clone()))
+            .id();
+        let far = app
+            .world_mut()
+            .spawn((Transform::from_xyz(9.0, 0.5, 0.0), seen))
+            .id();
+        let unseen = app
+            .world_mut()
+            .spawn((Transform::from_xyz(2.0, 0.0, 0.0), line(false)))
+            .id();
+        app.update();
+        app.update();
+        let share = |entity: Entity| {
+            let built = app.world().get::<Built>(entity).unwrap();
+            let materials = app.world().resource::<Assets<AxisLineMaterial>>();
+            materials.get(&built.material).unwrap().line.width_per_w
+        };
+        let (near, far) = (share(near), share(far));
+        assert!(near > 0.0, "{near}");
+        assert!((near - far).abs() < 1e-4 * near, "{near} against {far}");
+        assert_eq!(share(unseen), 0.0);
+    }
+
+    /// A line whose origin is behind the camera, running out in front of it,
+    /// is drawn where it is seen; one wholly behind the camera hides.
+    #[test]
+    fn a_line_from_behind_the_camera_is_drawn_where_it_is_seen() {
+        let mut app = app();
+        let camera = camera(&mut app);
+        let seen = |reach: f32| AxisLine {
+            reach,
+            size: GizmoSize::World(1.0),
+            camera: Some(camera),
+            ..line(false)
+        };
+        // From a metre behind the eye, out to three in front.
+        let entity = app
+            .world_mut()
+            .spawn((Transform::from_xyz(-1.0, 0.2, 0.0), seen(4.0)))
+            .id();
+        app.update();
+        app.update();
+        let visibility = |app: &mut App| {
+            let world = app.world_mut();
+            world
+                .query::<(&Half, &Visibility)>()
+                .iter(world)
+                .map(|(_, visibility)| *visibility)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(visibility(&mut app), [Visibility::Inherited]);
+        // Ending half a metre behind the eye: none of it is seen.
+        app.world_mut().entity_mut(entity).insert(seen(0.5));
+        app.update();
+        assert_eq!(visibility(&mut app), [Visibility::Hidden]);
     }
 
     /// A scaled entity's line keeps its reach, however unevenly it is
