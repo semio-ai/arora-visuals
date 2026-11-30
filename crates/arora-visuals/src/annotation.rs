@@ -45,6 +45,7 @@ use std::collections::HashMap;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::{NoFrustumCulling, VisibilitySystems};
+use bevy::camera::CameraUpdateSystems;
 use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
@@ -302,6 +303,9 @@ fn add_systems(app: &mut App) {
             place
                 .in_set(AnnotationSystems)
                 .after(TransformSystems::Propagate)
+                // Sizes in pixels are measured through the camera's
+                // projection, which is brought to this frame's viewport there.
+                .after(CameraUpdateSystems)
                 .before(AxisLineSystems)
                 // Shown or hidden this frame, not the next.
                 .before(VisibilitySystems::VisibilityPropagate),

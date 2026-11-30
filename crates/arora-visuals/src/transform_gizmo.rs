@@ -68,6 +68,7 @@
 
 use bevy::asset::{embedded_asset, embedded_path, AssetPath};
 use bevy::camera::visibility::NoFrustumCulling;
+use bevy::camera::CameraUpdateSystems;
 use bevy::light::{NotShadowCaster, NotShadowReceiver};
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{Material, MaterialPipeline, MaterialPipelineKey, MaterialPlugin};
@@ -740,6 +741,9 @@ impl Plugin for TransformGizmoPlugin {
                     .chain()
                     .in_set(TransformGizmoSystems)
                     .after(TransformSystems::Propagate)
+                    // Sized in pixels through the camera's projection, which
+                    // is brought to this frame's viewport there.
+                    .after(CameraUpdateSystems)
                     .before(AxisLineSystems),
             );
     }
