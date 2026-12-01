@@ -260,7 +260,9 @@ mod tests {
         let mut holds = Holds::default();
         holds.hold("an-instance", vec![target(ID), target(&format!("{ID}:x"))]);
         holds.release("an-instance", Some(vec![target(ID)]));
-        let held = holds.of("an-instance").expect("the component is still held");
+        let held = holds
+            .of("an-instance")
+            .expect("the component is still held");
         assert_eq!(
             resolve(held, id, Decoded::Triple([1.0, 2.0, 3.0]), || Some(
                 Decoded::Triple([7.0, 7.0, 7.0])
