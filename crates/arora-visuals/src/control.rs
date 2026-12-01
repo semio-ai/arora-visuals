@@ -93,7 +93,8 @@
 //! given none takes its view's: the [`ControlSize`] on the camera it is used
 //! through, which a host sets where its world is not robot-sized — a face
 //! authored tens of units across, say — so that every driver's controls are
-//! sized for it without each knowing the world's units. With neither, a
+//! sized for it without each knowing the world's units. Next comes the
+//! [`ControlSize`] on the control's instance, if any. With none, a
 //! transform control is [`GIZMO_SIZE`](crate::transform_gizmo::GIZMO_SIZE)
 //! and a joint control what its host resolved it at.
 //!
@@ -626,7 +627,7 @@ pub struct JointRequest {
     colour: Option<Color>,
 }
 
-/// The size of the controls used through this camera that are given none of
+/// On a camera or instance: the size of controls that are given none of
 /// their own ([module docs](self#how-big-a-control-is-controlsize)). A kind
 /// left `None` keeps its own default.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
@@ -996,7 +997,7 @@ impl Plugin for ControlsPlugin {
 }
 
 /// Sizes each control's gizmo: the size its driver gave it, else its view's
-/// ([`ControlSize`]), else the size it was made at. A joint control is sized
+/// ([`ControlSize`]), else its instance's [`ControlSize`], else the size it was made at. A joint control is sized
 /// only once its host has resolved it, in the passes before this, so the size
 /// it was made at is the host's rather than its view's.
 fn size_controls(
@@ -1007,10 +1008,12 @@ fn size_controls(
 ) {
     for placed in controls.0.values() {
         let view = views.get(placed.camera).ok();
+        let instance = placed.instance.and_then(|entity| views.get(entity).ok());
         if let Ok(gizmo) = transform_gizmos.get_mut(placed.gizmo) {
             if let Some(size) = placed
                 .size
                 .or(view.and_then(|view| view.transform))
+                .or(instance.and_then(|instance| instance.transform))
                 .or(placed.made_at)
             {
                 gizmo
@@ -1021,6 +1024,7 @@ fn size_controls(
             if let Some(size) = placed
                 .size
                 .or(view.and_then(|view| view.joint))
+                .or(instance.and_then(|instance| instance.joint))
                 .or(placed.made_at)
             {
                 gizmo
@@ -2707,6 +2711,49 @@ mod tests {
             size: None,
             face_viewer: false,
         }
+    }
+
+    #[test]
+    fn instance_sizes_are_defaults_below_host_and_view_overrides() {
+        let (mut app, body) = scene();
+        robot(&mut app, body);
+        let root = app
+            .world_mut()
+            .query::<(Entity, &EntityInstance)>()
+            .iter(app.world())
+            .find(|(_, instance)| instance.id == ROBOT)
+            .unwrap()
+            .0;
+        app.world_mut().entity_mut(root).insert(ControlSize {
+            transform: Some(GizmoSize::World(0.05)),
+            joint: Some(GizmoSize::World(0.04)),
+        });
+        send(&mut app, add("whole", on_robot()));
+        send(&mut app, add("joint", joint_on(ROBOT)));
+        let whole = app.world().resource::<Controls>().gizmo("whole").unwrap();
+        let joint = app.world().resource::<Controls>().gizmo("joint").unwrap();
+        assert_eq!(
+            app.world().get::<TransformGizmo>(whole).unwrap().size,
+            GizmoSize::World(0.05)
+        );
+        assert_eq!(
+            app.world().get::<JointGizmo>(joint).unwrap().size,
+            GizmoSize::World(0.04)
+        );
+        let camera = app.world().get::<TransformGizmo>(whole).unwrap().camera;
+        app.world_mut().entity_mut(camera).insert(ControlSize {
+            transform: Some(GizmoSize::Pixels(70.0)),
+            joint: None,
+        });
+        app.update();
+        assert_eq!(
+            app.world().get::<TransformGizmo>(whole).unwrap().size,
+            GizmoSize::Pixels(70.0)
+        );
+        assert_eq!(
+            app.world().get::<JointGizmo>(joint).unwrap().size,
+            GizmoSize::World(0.04)
+        );
     }
 
     /// A control given no size takes its view's, one given a size keeps it
