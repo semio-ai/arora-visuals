@@ -68,6 +68,7 @@
 
 use bevy::asset::{embedded_asset, embedded_path, AssetPath};
 use bevy::camera::visibility::NoFrustumCulling;
+use bevy::camera::CameraUpdateSystems;
 use bevy::light::{NotShadowCaster, NotShadowReceiver};
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{Material, MaterialPipeline, MaterialPipelineKey, MaterialPlugin};
@@ -80,7 +81,7 @@ use bevy::render::render_resource::{
 };
 use bevy::shader::ShaderRef;
 
-use crate::axis_line::{AxisLine, AxisLinePlugin, AxisLineSystems};
+use crate::axis_line::{AxisLine, AxisLinePlugin, AxisLineSystems, LineStyle};
 use crate::joint_gizmo::{
     distance as joint_distance, dragged, reach as joint_reach, take, value_of, JointDrag,
     JointGizmo, JointHeld, JointReach, Rest,
@@ -500,6 +501,13 @@ pub struct GizmoPart;
 pub(crate) const SHAFT_LENGTH: f32 = 0.8;
 pub(crate) const CONE_LENGTH: f32 = 0.2;
 pub(crate) const CONE_RADIUS: f32 = 0.05;
+/// An arrow's head: a cone along +Y standing on its base at the origin, so it
+/// sits on the end of a shaft. A gizmo's arrows and an annotation's are drawn
+/// with this one shape, so the two never look like different arrows.
+pub(crate) fn arrow_head(radius: f32, height: f32) -> Mesh {
+    Mesh::from(Cone { radius, height }).translated_by(Vec3::Y * height / 2.0)
+}
+
 /// A ring's radius, in units of the gizmo's size; public so a host can place
 /// things — a label, say — clear of a ring.
 pub const RING_RADIUS: f32 = 0.65;
@@ -724,6 +732,7 @@ impl Plugin for TransformGizmoPlugin {
         app.init_resource::<GizmoPointer>()
             .init_resource::<GizmoDrags>()
             .init_resource::<PressedScene>()
+            .init_resource::<HoverPosition>()
             .add_observer(note_scene_press)
             .add_observer(report_other_press)
             .add_systems(Update, drive.in_set(TransformGizmoSystems))
@@ -733,6 +742,9 @@ impl Plugin for TransformGizmoPlugin {
                     .chain()
                     .in_set(TransformGizmoSystems)
                     .after(TransformSystems::Propagate)
+                    // Sized in pixels through the camera's projection, which
+                    // is brought to this frame's viewport there.
+                    .after(CameraUpdateSystems)
                     .before(AxisLineSystems),
             );
     }
@@ -743,6 +755,10 @@ impl Plugin for TransformGizmoPlugin {
 /// handle, so a click on a control over a handle stays the control's.
 #[derive(Resource, Default)]
 struct PressedScene(bool);
+
+/// Position for which the last displayed hover was resolved.
+#[derive(Resource, Default)]
+struct HoverPosition(Option<Vec2>);
 
 fn note_scene_press(
     press: On<PointerPress>,
@@ -900,14 +916,7 @@ fn build_parts(
                         // base, not its middle, is at the piece's origin.
                         [0.0, GROW].map(|grow| {
                             let scale = (CONE_RADIUS + grow) / CONE_RADIUS;
-                            let height = CONE_LENGTH * scale;
-                            meshes.add(
-                                Mesh::from(Cone {
-                                    radius: CONE_RADIUS * scale,
-                                    height,
-                                })
-                                .translated_by(Vec3::Y * height / 2.0),
-                            )
+                            meshes.add(arrow_head(CONE_RADIUS * scale, CONE_LENGTH * scale))
                         }),
                         look,
                         false,
@@ -1290,10 +1299,12 @@ impl Candidate {
 /// The handle nearest `cursor` within reach, of any visible gizmo that takes
 /// the pointer, through
 /// each gizmo's own camera: what the pointer is over. Hover, a take and a
-/// press with another button all ask this one search, so they cannot
-/// disagree about what a pointer is on.
+/// press with another button all ask this one search. A press at the last
+/// hover position prefers the displayed handle while it is still a valid hit;
+/// otherwise the nearest handle wins.
 fn nearest_handle<'a>(
     cursor: Vec2,
+    preferred: Option<(Entity, GizmoHandle)>,
     gizmos: impl Iterator<
         Item = (
             Entity,
@@ -1316,7 +1327,14 @@ fn nearest_handle<'a>(
 ) -> Option<Candidate> {
     let mut nearest: Option<(f32, Candidate)> = None;
     let mut offer = |distance: f32, candidate: Candidate| {
-        if distance <= REACH_PX && nearest.as_ref().is_none_or(|(best, _)| distance < *best) {
+        if distance <= REACH_PX
+            && nearest.as_ref().is_none_or(|(best, current)| {
+                let candidate_preferred = Some(candidate.grip()) == preferred;
+                let current_preferred = Some(current.grip()) == preferred;
+                (candidate_preferred && !current_preferred)
+                    || (candidate_preferred == current_preferred && distance < *best)
+            })
+        {
             nearest = Some((distance, candidate));
         }
     };
@@ -1370,6 +1388,8 @@ fn nearest_handle<'a>(
 /// What [`nearest_handle`] reads, for an observer that asks it of a press.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct HandleFinder<'w, 's> {
+    pointer: Option<Res<'w, GizmoPointer>>,
+    hover_position: Option<Res<'w, HoverPosition>>,
     gizmos: Query<
         'w,
         's,
@@ -1428,6 +1448,11 @@ impl HandleFinder<'_, '_> {
         };
         nearest_handle(
             position,
+            self.hover_position
+                .as_ref()
+                .zip(self.pointer.as_ref())
+                .filter(|(hover, _)| hover.0 == Some(position))
+                .and_then(|(_, pointer)| pointer.hovered),
             self.gizmos
                 .iter()
                 .filter(|(_, gizmo, ..)| seen(gizmo.camera)),
@@ -1495,6 +1520,7 @@ fn drive(
     mut drags: ResMut<GizmoDrags>,
     mut pressed_scene: ResMut<PressedScene>,
     mut held: Local<Option<Held>>,
+    mut hover_position: ResMut<HoverPosition>,
 ) {
     // Taken every frame, so a press noted and not acted on cannot linger.
     let on_scene = std::mem::take(&mut pressed_scene.0);
@@ -1711,6 +1737,13 @@ fn drive(
     // Nothing held: find what is under the pointer — unless a button is
     // already down for something else, such as a turn of the view, which a
     // handle passing under the pointer must not interrupt.
+    // At a stationary press, keep the handle the host displayed as hovered,
+    // if the fresh hit search still finds it reachable. Moving the pointer
+    // always arbitrates anew, including moves between two frames.
+    let preferred = (buttons.just_pressed(MouseButton::Left) && hover_position.0 == cursor)
+        .then_some(pointer.hovered)
+        .flatten();
+    hover_position.0 = cursor;
     pointer.hovered = None;
     if buttons.get_pressed().next().is_some() && !buttons.just_pressed(MouseButton::Left) {
         return;
@@ -1720,6 +1753,7 @@ fn drive(
     };
     let Some(candidate) = nearest_handle(
         cursor,
+        preferred,
         gizmos.iter().filter(|(_, gizmo, ..)| seen(gizmo.camera)),
         joints.iter().filter(|(_, joint, ..)| seen(joint.camera)),
         &cameras,
@@ -2067,6 +2101,7 @@ fn place_parts(
             size: gizmo.size,
             camera: Some(gizmo.camera),
             colour: gizmo.colours[axis].with_alpha(gizmo.colours[axis].alpha() * gizmo.opacity),
+            style: LineStyle::GUIDE,
         };
         let mut present = Vec::new();
         for (guide, axis, parent, mut shown, mut guide_global) in &mut guides {
@@ -2121,6 +2156,7 @@ mod tests {
             .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<GizmoPointer>()
             .init_resource::<PressedScene>()
+            .init_resource::<HoverPosition>()
             .init_resource::<GizmoDrags>()
             .init_resource::<Phases>()
             .init_resource::<Gestures>()
@@ -2172,6 +2208,175 @@ mod tests {
         let gizmo = spawn(world, target, camera);
         world.entity_mut(gizmo).insert(InheritedVisibility::VISIBLE);
         (app, window, gizmo)
+    }
+
+    /// A displayed transform ring keeps a stationary press over an overlapping
+    /// joint even if a tiny pose/size change makes the joint fractionally closer.
+    /// A moved cursor and a now-inert displayed control arbitrate afresh.
+    #[test]
+    fn overlapping_press_keeps_displayed_hover_only_while_reachable() {
+        #[derive(Resource, Default)]
+        struct Pressed(Option<Entity>);
+        for mode in [TransformMode::Rotate, TransformMode::Translate] {
+            for secondary in [false, true] {
+                for change in [
+                    "stationary",
+                    "moved",
+                    "inert",
+                    "hidden",
+                    "removed",
+                    "unreachable",
+                ] {
+                    let (mut app, window, gizmo) = driving(|world, target, camera| {
+                        let mut gizmo = TransformGizmo::new(target, camera);
+                        gizmo.only = Some(mode);
+                        transform_gizmo_entity(world, gizmo)
+                    });
+                    let transform = app.world().get::<TransformGizmo>(gizmo).unwrap();
+                    let (target, camera) = (transform.target, transform.camera);
+                    let joint = {
+                        let world = app.world_mut();
+                        let mut joint = JointGizmo::new(
+                            target,
+                            camera,
+                            crate::joint_gizmo::JointMotion::Turn,
+                            Dir3::Z,
+                            -3.0,
+                            3.0,
+                            0.0,
+                            Color::WHITE,
+                        );
+                        joint.size = GIZMO_SIZE;
+                        joint.interactive = false;
+                        world
+                            .spawn((
+                                joint,
+                                crate::joint_gizmo::Rest(Transform::IDENTITY, target),
+                                InheritedVisibility::VISIBLE,
+                            ))
+                            .id()
+                    };
+                    let position = app
+                        .world()
+                        .get::<Camera>(camera)
+                        .unwrap()
+                        .world_to_viewport(
+                            app.world().get::<GlobalTransform>(camera).unwrap(),
+                            (if mode == TransformMode::Translate {
+                                Vec3::X
+                            } else {
+                                Vec3::new(1.0, 1.0, 0.0).normalize()
+                            }) * RING_RADIUS
+                                * 0.25,
+                        )
+                        .unwrap();
+                    app.world_mut()
+                        .get_mut::<Window>(window)
+                        .unwrap()
+                        .set_cursor_position(Some(position));
+                    app.update();
+                    assert_eq!(
+                        app.world().resource::<GizmoPointer>().hovered.unwrap().0,
+                        gizmo
+                    );
+                    app.world_mut()
+                        .get_mut::<JointGizmo>(joint)
+                        .unwrap()
+                        .interactive = true;
+                    app.world_mut()
+                        .get_mut::<TransformGizmo>(gizmo)
+                        .unwrap()
+                        .size = GizmoSize::World(0.26);
+                    if mode == TransformMode::Translate {
+                        app.world_mut()
+                            .get_mut::<TransformGizmo>(gizmo)
+                            .unwrap()
+                            .offset
+                            .translation = Vec3::Z * 0.01;
+                    }
+                    match change {
+                        "moved" => app
+                            .world_mut()
+                            .get_mut::<Window>(window)
+                            .unwrap()
+                            .set_cursor_position(Some(position + Vec2::new(-0.01, 0.0))),
+                        "inert" => {
+                            app.world_mut()
+                                .get_mut::<TransformGizmo>(gizmo)
+                                .unwrap()
+                                .interactive = false
+                        }
+                        "hidden" => {
+                            *app.world_mut()
+                                .get_mut::<InheritedVisibility>(gizmo)
+                                .unwrap() = InheritedVisibility::HIDDEN
+                        }
+                        "removed" => {
+                            app.world_mut().despawn(gizmo);
+                        }
+                        "unreachable" => {
+                            app.world_mut()
+                                .get_mut::<TransformGizmo>(gizmo)
+                                .unwrap()
+                                .offset
+                                .translation = Vec3::Z * 2.0;
+                        }
+                        _ => (),
+                    }
+                    let taken = if secondary {
+                        use bevy::picking::backend::HitData;
+                        use bevy::picking::events::Pointer;
+                        use bevy::picking::pointer::{Location, PointerId};
+                        let world = app.world_mut();
+                        world.init_resource::<Pressed>();
+                        world.add_observer(report_other_press);
+                        world.add_observer(|press: On<GizmoPress>, mut heard: ResMut<Pressed>| {
+                            heard.0 = Some(press.entity);
+                        });
+                        let position = world
+                            .get::<Window>(window)
+                            .unwrap()
+                            .cursor_position()
+                            .unwrap();
+                        world.trigger(PointerPress {
+                            entity: window,
+                            pointer: Pointer::new(
+                                PointerId::Mouse,
+                                Location {
+                                    target: bevy::camera::NormalizedRenderTarget::Window(
+                                        bevy::window::WindowRef::Entity(window)
+                                            .normalize(None)
+                                            .unwrap(),
+                                    ),
+                                    position,
+                                },
+                            ),
+                            button: PointerButton::Secondary,
+                            hit: HitData::new(window, 0.0, None, None),
+                            count: 1,
+                        });
+                        world.flush();
+                        world.resource::<Pressed>().0.unwrap()
+                    } else {
+                        app.world_mut()
+                            .resource_mut::<ButtonInput<MouseButton>>()
+                            .press(MouseButton::Left);
+                        app.world_mut().resource_mut::<PressedScene>().0 = true;
+                        app.update();
+                        app.world().resource::<GizmoPointer>().dragging.unwrap().0
+                    };
+                    assert_eq!(
+                        taken,
+                        if change == "stationary" { gizmo } else { joint },
+                        "{change}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn transform_gizmo_entity(world: &mut World, gizmo: TransformGizmo) -> Entity {
+        world.spawn((gizmo, Facing(Vec3::ONE))).id()
     }
 
     /// A gizmo seen through a camera drawing into an image — a screen's
@@ -2828,6 +3033,7 @@ mod tests {
 
         let mut world = World::new();
         world.init_resource::<Heard>();
+        world.init_resource::<HoverPosition>();
         world.add_observer(report_other_press);
         world.add_observer(|_: On<GizmoPress>, mut heard: ResMut<Heard>| heard.0 += 1);
         let window = world.spawn(Window::default()).id();

@@ -23,7 +23,7 @@
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 
-use crate::axis_line::{AxisLine, AxisLinePlugin};
+use crate::axis_line::{AxisLine, AxisLinePlugin, LineStyle};
 use crate::transform_gizmo::{
     add_handle_material, unit_size, GizmoPart, GizmoSize, HandleMaterial, HandleUniform,
     AXIS_COLOURS, CONE_LENGTH, CONE_RADIUS, GIZMO_SIZE, SHAFT_LENGTH, TUBE,
@@ -175,6 +175,7 @@ fn build_axes(
                         size: axes.size,
                         camera: axes.camera,
                         colour,
+                        style: LineStyle::GUIDE,
                     },
                     Transform::default(),
                     Visibility::default(),
