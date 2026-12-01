@@ -26,6 +26,7 @@ use bevy::prelude::*;
 use bevy::camera::visibility::VisibilitySystems;
 use bevy::camera::CameraUpdateSystems;
 
+use crate::annotation::{AnnotationPart, SeenThrough};
 use crate::axes::{AxesOf, FrameAxes, FrameAxesSystems};
 use crate::axis_line::{AxisLine, AxisLineSystems, Half};
 use crate::joint_gizmo::{JointGizmo, JointPart};
@@ -146,6 +147,7 @@ struct Aids<'w, 's> {
     joints: Query<'w, 's, (Entity, &'static JointGizmo)>,
     frames: Query<'w, 's, (Entity, &'static FrameAxes)>,
     lines: Query<'w, 's, (Entity, &'static AxisLine)>,
+    annotations: Query<'w, 's, (Entity, &'static SeenThrough)>,
 }
 
 impl Aids<'_, '_> {
@@ -161,7 +163,12 @@ impl Aids<'_, '_> {
             .map(|(aid, joint)| (aid, Some(joint.camera)));
         let frames = self.frames.iter().map(|(aid, frame)| (aid, frame.camera));
         let lines = self.lines.iter().map(|(aid, line)| (aid, line.camera));
-        gizmos.chain(joints).chain(frames).chain(lines)
+        let annotations = self.annotations.iter().map(|(aid, seen)| (aid, seen.0));
+        gizmos
+            .chain(joints)
+            .chain(frames)
+            .chain(lines)
+            .chain(annotations)
     }
 }
 
@@ -240,6 +247,7 @@ struct PartKinds<'w, 's> {
     joint_pieces: Query<'w, 's, (), With<JointPart>>,
     halves: Query<'w, 's, (), With<Half>>,
     arrows_of: Query<'w, 's, &'static AxesOf>,
+    annotation_parts: Query<'w, 's, (), With<AnnotationPart>>,
 }
 
 impl PartKinds<'_, '_> {
@@ -266,6 +274,10 @@ impl PartKinds<'_, '_> {
             } else if self.halves.contains(part) {
                 if let Ok((_, line)) = aids.lines.get(at) {
                     return Some(line.camera);
+                }
+            } else if self.annotation_parts.contains(part) {
+                if let Ok((_, seen)) = aids.annotations.get(at) {
+                    return Some(seen.0);
                 }
             } else if let Ok(AxesOf(frame)) = self.arrows_of.get(at) {
                 return aids.frames.get(*frame).ok().map(|(_, frame)| frame.camera);
@@ -400,6 +412,7 @@ mod tests {
         JointPiece,
         Half,
         Arrow,
+        Annotation,
     }
 
     /// A part of `kind` built for `aid`, placed as its aid places it: under
@@ -411,6 +424,7 @@ mod tests {
             Kind::Handle => world.spawn((mesh, Part::stub(), ChildOf(aid))).id(),
             Kind::JointPiece => world.spawn((mesh, JointPart::stub(), ChildOf(aid))).id(),
             Kind::Half => world.spawn((mesh, Half::stub(), ChildOf(aid))).id(),
+            Kind::Annotation => world.spawn((mesh, AnnotationPart, ChildOf(aid))).id(),
             Kind::Arrow => {
                 let holder = world.spawn((AxesOf(aid), ChildOf(aid))).id();
                 world.spawn((mesh, ChildOf(holder))).id()
@@ -527,6 +541,22 @@ mod tests {
             .intersects(&only(given.aids)));
     }
 
+    /// An annotation's heads, dots and fills are kept to the camera it is
+    /// drawn for, with no line of its own to ask for that camera's layers.
+    #[test]
+    fn annotation_parts_are_kept_to_their_camera() {
+        let mut app = app();
+        let camera = app.world_mut().spawn_empty().id();
+        let root = app
+            .world_mut()
+            .spawn(crate::annotation::SeenThrough(Some(camera)))
+            .id();
+        let dot = part(&mut app, root, Kind::Annotation);
+        app.update();
+        let wanted = only(app.world().get::<ViewLayers>(camera).unwrap().aids);
+        assert_eq!(app.world().get::<RenderLayers>(dot), Some(&wanted));
+    }
+
     /// Joint gizmos and axis lines are kept to their camera as transform
     /// gizmos and frames are.
     #[test]
@@ -547,6 +577,7 @@ mod tests {
                 size: GizmoSize::World(1.0),
                 camera: Some(camera),
                 colour: Color::WHITE,
+                style: crate::axis_line::LineStyle::GUIDE,
             })
             .id();
         let half = part(&mut app, line, Kind::Half);
