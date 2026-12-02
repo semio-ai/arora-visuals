@@ -60,6 +60,38 @@ use crate::view_layer::{
 /// encoding leaves alpha as it is.
 const MASK_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
 
+/// Sampling work for a selected outline. Both keep the same line width and
+/// colour; an empty selection never draws the composite.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutlineSamples {
+    /// Three rings of sixteen samples, plus the centre.
+    #[default]
+    Full,
+    /// Eight samples at the line's outer radius, plus the centre.
+    Reduced,
+}
+
+impl OutlineSamples {
+    fn rings(self) -> u32 {
+        match self {
+            Self::Full => 3,
+            Self::Reduced => 1,
+        }
+    }
+
+    fn steps(self) -> u32 {
+        match self {
+            Self::Full => 16,
+            Self::Reduced => 8,
+        }
+    }
+
+    /// The maximum mask reads per fragment, including the centre.
+    pub fn count(self) -> u32 {
+        1 + self.rings() * self.steps()
+    }
+}
+
 /// Outline this camera's view of the selection.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct OutlineView {
@@ -74,6 +106,8 @@ pub struct OutlineView {
     /// Like the line, the fill shows through whatever stands in front of the
     /// selection.
     pub fill: f32,
+    /// Sampling work; full sampling unless the host asks for reduced.
+    pub samples: OutlineSamples,
 }
 
 impl Default for OutlineView {
@@ -84,6 +118,7 @@ impl Default for OutlineView {
             colour: Color::WHITE,
             width: 3.0,
             fill: 0.0,
+            samples: OutlineSamples::Full,
         }
     }
 }
@@ -139,7 +174,8 @@ pub struct OutlineUniform {
     /// In physical pixels.
     pub width: f32,
     pub fill: f32,
-    pub _padding: Vec2,
+    pub rings: u32,
+    pub steps: u32,
 }
 
 /// The overlay's material; see `outline.wesl`.
@@ -344,7 +380,8 @@ fn uniform(settings: &OutlineView, highlight: Option<Highlight>, scale: f32) -> 
         colour: LinearRgba::from(highlight.colour.unwrap_or(settings.colour)).to_vec4(),
         width: highlight.width.unwrap_or(settings.width) * scale,
         fill: highlight.fill.unwrap_or(settings.fill),
-        ..default()
+        rings: settings.samples.rings(),
+        steps: settings.samples.steps(),
     }
 }
 
@@ -534,7 +571,11 @@ fn sync_mask(
         );
         let stale = materials.get(&parts.material).is_some_and(|material| {
             let held = &material.outline;
-            held.colour != wanted.colour || held.width != wanted.width || held.fill != wanted.fill
+            held.colour != wanted.colour
+                || held.width != wanted.width
+                || held.fill != wanted.fill
+                || held.rings != wanted.rings
+                || held.steps != wanted.steps
         });
         if stale || resized {
             if let Some(mut material) = materials.get_mut(&parts.material) {
@@ -619,6 +660,55 @@ mod tests {
                     .chain(),
             );
         app
+    }
+
+    #[test]
+    fn full_outline_samples_preserve_the_original_kernel() {
+        assert_eq!(OutlineSamples::default(), OutlineSamples::Full);
+        assert_eq!(OutlineSamples::Full.count(), 49);
+        let full = uniform(&OutlineView::default(), None, 1.0);
+        assert_eq!((full.rings, full.steps), (3, 16));
+    }
+
+    #[test]
+    fn reduced_sampling_keeps_the_selected_composite_and_line_width() {
+        let (mut app, view) = selectable_outline();
+        app.world_mut()
+            .get_mut::<OutlineView>(view)
+            .unwrap()
+            .samples = OutlineSamples::Reduced;
+        app.world_mut()
+            .resource_mut::<Selections>()
+            .0
+            .insert("asset".into(), vec![Selection::of("part")]);
+        app.update();
+        let parts = app.world().get::<OutlineParts>(view).unwrap();
+        assert!(parts.selecting);
+        assert!(app
+            .world()
+            .get::<MeshMaterial3d<OutlineMaterial>>(parts.overlay)
+            .is_some());
+        let material = app
+            .world()
+            .resource::<Assets<OutlineMaterial>>()
+            .get(&parts.material)
+            .unwrap();
+        assert_eq!((material.outline.rings, material.outline.steps), (1, 8));
+        assert_eq!(OutlineSamples::Reduced.count(), 9);
+        assert_eq!(material.outline.width, OutlineView::default().width);
+        assert!(material.outline.colour.w > 0.0);
+        assert_eq!(
+            app.world().get::<Visibility>(parts.overlay),
+            Some(&Visibility::Inherited)
+        );
+
+        app.world_mut().resource_mut::<Selections>().0.clear();
+        app.update();
+        let parts = app.world().get::<OutlineParts>(view).unwrap();
+        assert!(app
+            .world()
+            .get::<MeshMaterial3d<OutlineMaterial>>(parts.overlay)
+            .is_none());
     }
 
     /// An outlined view's quad is on its `aids` layer and its mask camera
@@ -1094,6 +1184,7 @@ mod tests {
             colour: Color::WHITE,
             width: 3.0,
             fill: 0.2,
+            samples: OutlineSamples::Full,
         };
         let red = Color::srgb(1.0, 0.0, 0.0);
         let shown = uniform(
