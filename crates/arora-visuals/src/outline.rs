@@ -141,10 +141,12 @@ impl Default for OutlineView {
 /// altered by it: a view with something selected outlines exactly that, and
 /// its selection's own drawing builds what it needs.
 ///
-/// Taken away once the view starts preparing; inserting it again prepares
-/// again, which is worth doing only when meshes with materials not yet
-/// outlined have appeared. Covers what the view draws at the time: a mesh
-/// hidden or outside the view then is not prepared.
+/// Stays on the view while it prepares and is taken away in the frame it
+/// returns to idle, so a host that draws only on demand can keep drawing
+/// while it is present. Inserting it again afterwards prepares again, which
+/// is worth doing only when meshes with materials not yet outlined have
+/// appeared. Covers what the view draws at the time: a mesh hidden or
+/// outside the view then is not prepared.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct PrepareOutline;
 
@@ -506,11 +508,13 @@ fn mark_selection(
     let mut views: Vec<_> = views
         .iter_mut()
         .map(|(view, given, layers, mut parts, asked)| {
-            if asked {
-                commands.entity(view).remove::<PrepareOutline>();
-                parts.preparing = PREPARE_FRAMES;
-            } else if parts.preparing > 0 {
+            if parts.preparing > 0 {
                 parts.preparing -= 1;
+                if parts.preparing == 0 {
+                    commands.entity(view).remove::<PrepareOutline>();
+                }
+            } else if asked {
+                parts.preparing = PREPARE_FRAMES;
             }
             (*given, layers.cloned().unwrap_or_default(), parts)
         })
@@ -1095,11 +1099,15 @@ mod tests {
                 outline_of(&app, &material).colour.w > 0.0,
                 "the shown material keeps its colour"
             );
+            assert!(
+                app.world().get::<PrepareOutline>(view).is_some(),
+                "frame {frame}: present while preparing, so a host keeps drawing",
+            );
         }
-        assert!(app.world().get::<PrepareOutline>(view).is_none());
 
         app.update();
         assert_eq!(drawn(&app, view), (false, false, None));
+        assert!(app.world().get::<PrepareOutline>(view).is_none());
         for mesh in [part, other] {
             assert!(app.world().get::<RenderLayers>(mesh).is_none());
             assert!(app.world().get::<Outlined>(mesh).is_none());
