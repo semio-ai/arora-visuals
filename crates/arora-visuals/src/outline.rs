@@ -28,6 +28,16 @@
 //! A view's outline takes its colour, width and fill from the selection it
 //! shows: a highlight one of those selected elements brings applies to that
 //! view alone.
+//!
+//! # Preparing ahead of a first selection
+//!
+//! The GPU pipelines the outline draws with — each selected mesh's material
+//! as the mask camera sees it, and the quad's — are built the first time they
+//! are drawn. In a browser that build happens inside the frame, so the first
+//! selection stalls. A host that inserts [`PrepareOutline`] on an outlined
+//! view has the outline drawn for a few frames with every mesh of its indexed
+//! instances in the mask and a composite that paints nothing, which builds
+//! those pipelines while nothing is selected and nothing visible changes.
 
 use std::collections::{HashMap, HashSet};
 
@@ -61,7 +71,8 @@ use crate::view_layer::{
 const MASK_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
 
 /// Sampling work for a selected outline. Both keep the same line width and
-/// colour; an empty selection never draws the composite.
+/// colour; an empty selection never draws the composite, except invisibly
+/// while a view prepares its outline ([`PrepareOutline`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OutlineSamples {
     /// Three rings of sixteen samples, plus the centre.
@@ -123,6 +134,35 @@ impl Default for OutlineView {
     }
 }
 
+/// Asks an outlined view to prepare its outline now, so that a first
+/// selection later finds its pipelines already built. For a few frames the
+/// mask holds every mesh of the view's indexed instances and the composite
+/// paints nothing; then the view returns to idle. A real selection is never
+/// altered by it: a view with something selected outlines exactly that, and
+/// its selection's own drawing builds what it needs.
+///
+/// Taken away once the view starts preparing; inserting it again prepares
+/// again, which is worth doing only when meshes with materials not yet
+/// outlined have appeared. Covers what the view draws at the time: a mesh
+/// hidden or outside the view then is not prepared.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct PrepareOutline;
+
+/// How many frames a view prepares for.
+///
+/// A pipeline is queued in the first render frame whose views need it. On
+/// wasm and macOS Bevy then builds it synchronously in that frame's render
+/// step; elsewhere it starts a task that finishes whether or not the view
+/// still asks for it. So one extracted frame queues everything that is ready
+/// to be specialised then. Two things can push a pipeline's queuing a frame
+/// later: the quad's material is attached by a command, which Bevy's check
+/// for entities needing specialisation may already have run past; and a mask
+/// camera that has just become active may have no view key cached yet. That
+/// makes two frames what the mechanism needs. The third is margin: an extra
+/// frame costs one invisible mask pass, while a missed pipeline costs the
+/// stall this exists to remove.
+const PREPARE_FRAMES: u32 = 3;
+
 /// The quad the outline is painted on. A host that counts or frames the
 /// meshes in its scene should leave this out: it rides the camera and is not
 /// part of what the camera is looking at.
@@ -143,8 +183,23 @@ struct OutlineParts {
     overlay: Entity,
     mask: Handle<Image>,
     material: Handle<OutlineMaterial>,
+    /// The quad's material while preparing: the same material type, so the
+    /// same pipeline, with a uniform that paints nothing. A material of its
+    /// own rather than the shown one rewritten, so the quad never draws a
+    /// frame with one material's colour over the other's mask.
+    quiet: Handle<OutlineMaterial>,
     selecting: bool,
     highlight: Option<Highlight>,
+    /// Frames of preparing left, this one included.
+    preparing: u32,
+}
+
+impl OutlineParts {
+    /// Whether the mask is drawn from everything outlinable this frame
+    /// rather than from a selection.
+    fn prepares(&self) -> bool {
+        self.preparing > 0 && !self.selecting
+    }
 }
 
 /// On a mesh currently in some view's mask: whether it had no layers of its
@@ -168,7 +223,7 @@ fn own_layers(now: Option<&RenderLayers>, marked: Option<&Outlined>) -> Option<R
     (!(marked.bare && own == RenderLayers::default())).then_some(own)
 }
 
-#[derive(ShaderType, Clone, Debug, Default)]
+#[derive(ShaderType, Clone, Debug, Default, PartialEq)]
 pub struct OutlineUniform {
     pub colour: Vec4,
     /// In physical pixels.
@@ -303,6 +358,10 @@ fn attach_outline(
             outline: uniform(settings, None, 1.0),
             mask: mask.clone(),
         });
+        let quiet = materials.add(OutlineMaterial {
+            outline: quiet(uniform(settings, None, 1.0)),
+            mask: mask.clone(),
+        });
         let mask_camera = commands
             .spawn((
                 Camera3d::default(),
@@ -351,8 +410,10 @@ fn attach_outline(
             overlay,
             mask,
             material,
+            quiet,
             selecting: false,
             highlight: None,
+            preparing: 0,
         });
     }
 }
@@ -385,15 +446,37 @@ fn uniform(settings: &OutlineView, highlight: Option<Highlight>, scale: f32) -> 
     }
 }
 
+/// `shown` made to paint nothing. Blended as `AlphaMode::Blend` blends, a
+/// fragment of alpha zero leaves both the colour and the alpha beneath it
+/// exactly as they were; and with no fill, the shader discards every
+/// fragment inside the mask. So neither the line nor the fill can show.
+fn quiet(shown: OutlineUniform) -> OutlineUniform {
+    OutlineUniform {
+        colour: Vec4::ZERO,
+        fill: 0.0,
+        ..shown
+    }
+}
+
 /// Moves each selected mesh into the mask of every outlined view that draws
 /// it, and everything else out of the masks; and records, per view, whether
 /// it has anything to outline and the highlight its selection asks for.
+///
+/// A view preparing its outline, with nothing of its own selected, takes
+/// every mesh of the indexed instances it draws into its mask instead.
+#[allow(clippy::type_complexity)]
 fn mark_selection(
     mut commands: Commands,
     selections: Res<Selections>,
     instances: Query<&EntityInstance, Without<Superseded>>,
     parents: Query<&ChildOf>,
-    mut views: Query<(&ViewLayers, Option<&RenderLayers>, &mut OutlineParts)>,
+    mut views: Query<(
+        Entity,
+        &ViewLayers,
+        Option<&RenderLayers>,
+        &mut OutlineParts,
+        Has<PrepareOutline>,
+    )>,
     layers: Query<(Option<&RenderLayers>, Option<&Outlined>)>,
     outlined: Query<(Entity, &Outlined)>,
 ) {
@@ -420,38 +503,83 @@ fn mark_selection(
         }
     }
 
-    let views: Vec<_> = views
+    let mut views: Vec<_> = views
         .iter_mut()
-        .map(|(given, layers, parts)| (*given, layers.cloned().unwrap_or_default(), parts))
+        .map(|(view, given, layers, mut parts, asked)| {
+            if asked {
+                commands.entity(view).remove::<PrepareOutline>();
+                parts.preparing = PREPARE_FRAMES;
+            } else if parts.preparing > 0 {
+                parts.preparing -= 1;
+            }
+            (*given, layers.cloned().unwrap_or_default(), parts)
+        })
         .collect();
-    // Keyed, not searched: a held group selection can cover thousands of
-    // meshes, and this runs every frame.
-    let mut wanted: HashMap<Entity, (Option<RenderLayers>, RenderLayers)> = HashMap::new();
     let mut shown: Vec<Vec<&Selection>> = vec![Vec::new(); views.len()];
     let mut counted: Vec<HashSet<*const Selection>> = vec![HashSet::new(); views.len()];
-    for (mesh, own, selection) in &selected {
+    for (_, own, selection) in &selected {
         let drawn_on = own.clone().unwrap_or_default();
-        let mut joined = drawn_on.clone();
-        for (index, (given, content, _)) in views.iter().enumerate() {
-            if drawn_on.intersects(content) {
-                joined = joined.with(given.mask);
-                if counted[index].insert(std::ptr::from_ref(*selection)) {
-                    shown[index].push(selection);
-                }
+        for (index, (_, content, _)) in views.iter().enumerate() {
+            if drawn_on.intersects(content) && counted[index].insert(std::ptr::from_ref(*selection))
+            {
+                shown[index].push(selection);
             }
         }
-        if joined != drawn_on {
-            wanted.entry(*mesh).or_insert((own.clone(), joined));
-        }
     }
-    for ((_, _, mut parts), shown) in views.into_iter().zip(shown) {
+    for ((_, _, parts), shown) in views.iter_mut().zip(&shown) {
         let selecting = !shown.is_empty();
-        let highlight = highlight_of(shown);
+        let highlight = highlight_of(shown.iter().copied());
         if parts.selecting != selecting {
             parts.selecting = selecting;
         }
         if parts.highlight != highlight {
             parts.highlight = highlight;
+        }
+    }
+
+    // What each preparing view's mask takes: every outlinable mesh, not only
+    // the selected ones. Only for a view with nothing selected, so preparing
+    // never widens a real selection's outline.
+    let preparing: Vec<bool> = views.iter().map(|(_, _, parts)| parts.prepares()).collect();
+    let mut everything: Vec<(Entity, Option<RenderLayers>)> = Vec::new();
+    if preparing.contains(&true) {
+        let mut seen = HashSet::new();
+        for instance in &instances {
+            if !instance.bindings.indexed {
+                continue;
+            }
+            for mesh in instance.bindings.elements.values().filter_map(|e| e.mesh) {
+                if !seen.insert(mesh) {
+                    continue;
+                }
+                let Ok((now, marked)) = layers.get(mesh) else {
+                    continue;
+                };
+                everything.push((mesh, own_layers(now, marked)));
+            }
+        }
+    }
+
+    // Keyed, not searched: a held group selection can cover thousands of
+    // meshes, and this runs every frame.
+    let mut wanted: HashMap<Entity, (Option<RenderLayers>, RenderLayers)> = HashMap::new();
+    let candidates = selected
+        .iter()
+        .map(|(mesh, own, _)| (*mesh, own, true))
+        .chain(everything.iter().map(|(mesh, own)| (*mesh, own, false)));
+    for (mesh, own, chosen) in candidates {
+        let drawn_on = own.clone().unwrap_or_default();
+        let mut joined = drawn_on.clone();
+        for (index, (given, content, _)) in views.iter().enumerate() {
+            if (chosen || preparing[index]) && drawn_on.intersects(content) {
+                joined = joined.with(given.mask);
+            }
+        }
+        if joined != drawn_on {
+            wanted
+                .entry(mesh)
+                .and_modify(|(_, held)| *held = held.union(&joined))
+                .or_insert((own.clone(), joined));
         }
     }
 
@@ -505,10 +633,12 @@ fn sync_mask(
     for (camera, projection, settings, parts) in &views {
         // With nothing of its own selected a view has nothing to outline, and
         // the mask pass and the quad's dozens of samples a pixel would be
-        // paid for nothing; both stand down until a selection appears.
-        let selecting = parts.selecting;
+        // paid for nothing; both stand down until a selection appears. The
+        // one exception is the few frames a host asks the view to prepare
+        // its outline for, which draw both to build their pipelines.
+        let drawing = parts.selecting || parts.prepares();
         if let Ok((mut visibility, material)) = overlays.get_mut(parts.overlay) {
-            visibility.set_if_neq(if selecting {
+            visibility.set_if_neq(if drawing {
                 Visibility::Inherited
             } else {
                 Visibility::Hidden
@@ -516,11 +646,18 @@ fn sync_mask(
             // Visibility keeps the mask and overlay in step in this frame.
             // Withholding the material as well means an empty composite has
             // no draw to queue, including the frame the parts are created.
-            if selecting && material.is_none() {
+            // Swapping materials, rather than rewriting one, changes the
+            // quad's look in the same frame its mask changes.
+            let wanted = if parts.selecting {
+                &parts.material
+            } else {
+                &parts.quiet
+            };
+            if drawing && material.is_none_or(|held| held.0 != *wanted) {
                 commands
                     .entity(parts.overlay)
-                    .insert(MeshMaterial3d(parts.material.clone()));
-            } else if !selecting && material.is_some() {
+                    .insert(MeshMaterial3d(wanted.clone()));
+            } else if !drawing && material.is_some() {
                 commands
                     .entity(parts.overlay)
                     .remove::<MeshMaterial3d<OutlineMaterial>>();
@@ -534,8 +671,8 @@ fn sync_mask(
                 }
             }
             *lens = projection.clone();
-            if mask_camera.is_active != selecting {
-                mask_camera.is_active = selecting;
+            if mask_camera.is_active != drawing {
+                mask_camera.is_active = drawing;
             }
             // Just before the view, wherever the view now stands, so the mask
             // is drawn before the view reads it.
@@ -569,17 +706,15 @@ fn sync_mask(
             parts.highlight,
             camera.target_scaling_factor().unwrap_or(1.0),
         );
-        let stale = materials.get(&parts.material).is_some_and(|material| {
-            let held = &material.outline;
-            held.colour != wanted.colour
-                || held.width != wanted.width
-                || held.fill != wanted.fill
-                || held.rings != wanted.rings
-                || held.steps != wanted.steps
-        });
-        if stale || resized {
-            if let Some(mut material) = materials.get_mut(&parts.material) {
-                material.outline = wanted;
+        let quietly = quiet(wanted.clone());
+        for (handle, wanted) in [(&parts.material, wanted), (&parts.quiet, quietly)] {
+            let stale = materials
+                .get(handle)
+                .is_some_and(|material| material.outline != wanted);
+            if stale || resized {
+                if let Some(mut material) = materials.get_mut(handle) {
+                    material.outline = wanted;
+                }
             }
         }
     }
@@ -880,6 +1015,177 @@ mod tests {
         );
     }
 
+    /// Adds a second outlinable element, `other`, to the instance of
+    /// [`selectable_outline`], and returns its mesh and `part`'s.
+    fn with_another_part(app: &mut App) -> (Entity, Entity) {
+        let other = app.world_mut().spawn(Mesh3d::default()).id();
+        let mut instances = app.world_mut().query::<&mut EntityInstance>();
+        let mut instance = instances.single_mut(app.world_mut()).unwrap();
+        let part = instance.bindings.elements["part"].node;
+        instance.bindings.elements.insert(
+            "other".into(),
+            ElementTargets {
+                node: other,
+                mesh: Some(other),
+                morph: None,
+            },
+        );
+        (part, other)
+    }
+
+    /// What the view is drawing: whether its mask camera is active, whether
+    /// its quad is visible, and the material on the quad.
+    fn drawn(app: &App, view: Entity) -> (bool, bool, Option<Handle<OutlineMaterial>>) {
+        let parts = app.world().get::<OutlineParts>(view).unwrap();
+        (
+            app.world()
+                .get::<Camera>(parts.mask_camera)
+                .unwrap()
+                .is_active,
+            app.world().get::<Visibility>(parts.overlay) == Some(&Visibility::Inherited),
+            app.world()
+                .get::<MeshMaterial3d<OutlineMaterial>>(parts.overlay)
+                .map(|material| material.0.clone()),
+        )
+    }
+
+    fn outline_of(app: &App, handle: &Handle<OutlineMaterial>) -> OutlineUniform {
+        app.world()
+            .resource::<Assets<OutlineMaterial>>()
+            .get(handle)
+            .unwrap()
+            .outline
+            .clone()
+    }
+
+    /// Preparing draws the mask from every outlinable mesh and the quad with
+    /// a material that paints nothing, for a bounded number of frames, and
+    /// then leaves the view exactly as idle as it was: mask camera off, quad
+    /// hidden with no material to queue, and every mesh on its own layers.
+    #[test]
+    fn preparing_draws_the_outline_invisibly_then_returns_to_idle() {
+        let (mut app, view) = selectable_outline();
+        let (part, other) = with_another_part(&mut app);
+        app.update();
+        assert_eq!(drawn(&app, view), (false, false, None));
+
+        app.world_mut().entity_mut(view).insert(PrepareOutline);
+        for frame in 0..PREPARE_FRAMES {
+            app.update();
+            let parts = app.world().get::<OutlineParts>(view).unwrap();
+            let (quiet, material) = (parts.quiet.clone(), parts.material.clone());
+            let mask = app.world().get::<ViewLayers>(view).unwrap().mask;
+            assert!(!mask_is_selecting(&app, view), "frame {frame}");
+            assert_eq!(
+                drawn(&app, view),
+                (true, true, Some(quiet.clone())),
+                "frame {frame}"
+            );
+            for mesh in [part, other] {
+                assert_eq!(
+                    app.world().get::<RenderLayers>(mesh),
+                    Some(&RenderLayers::default().with(mask)),
+                    "frame {frame}: every mesh is in the mask",
+                );
+            }
+            let painted = outline_of(&app, &quiet);
+            assert_eq!(painted.colour.w, 0.0, "the composite paints no line");
+            assert_eq!(painted.fill, 0.0, "the composite paints no fill");
+            assert!(
+                outline_of(&app, &material).colour.w > 0.0,
+                "the shown material keeps its colour"
+            );
+        }
+        assert!(app.world().get::<PrepareOutline>(view).is_none());
+
+        app.update();
+        assert_eq!(drawn(&app, view), (false, false, None));
+        for mesh in [part, other] {
+            assert!(app.world().get::<RenderLayers>(mesh).is_none());
+            assert!(app.world().get::<Outlined>(mesh).is_none());
+        }
+    }
+
+    fn mask_is_selecting(app: &App, view: Entity) -> bool {
+        app.world().get::<OutlineParts>(view).unwrap().selecting
+    }
+
+    /// A selection made while a view prepares is outlined exactly as it
+    /// would be otherwise: its own material and colour, and only its own
+    /// meshes in the mask. When it is cleared before preparing ends, the
+    /// remaining frames are quiet again, and then the view is idle.
+    #[test]
+    fn a_selection_while_preparing_keeps_its_own_look() {
+        let (mut app, view) = selectable_outline();
+        let (part, other) = with_another_part(&mut app);
+        app.update();
+        app.world_mut().entity_mut(view).insert(PrepareOutline);
+        app.update();
+        let mask = app.world().get::<ViewLayers>(view).unwrap().mask;
+        let parts = app.world().get::<OutlineParts>(view).unwrap();
+        let (quiet, material) = (parts.quiet.clone(), parts.material.clone());
+
+        app.world_mut()
+            .resource_mut::<Selections>()
+            .0
+            .insert("asset".into(), vec![Selection::of("part")]);
+        app.update();
+        assert!(mask_is_selecting(&app, view));
+        assert_eq!(drawn(&app, view), (true, true, Some(material.clone())));
+        let shown = outline_of(&app, &material);
+        assert_eq!(shown, uniform(&OutlineView::default(), None, 1.0));
+        assert_eq!(
+            app.world().get::<RenderLayers>(part),
+            Some(&RenderLayers::default().with(mask)),
+        );
+        assert!(
+            app.world().get::<RenderLayers>(other).is_none(),
+            "an unselected mesh leaves the mask while a selection is shown",
+        );
+        assert!(app.world().get::<Outlined>(other).is_none());
+
+        app.world_mut().resource_mut::<Selections>().0.clear();
+        app.update();
+        assert_eq!(
+            drawn(&app, view),
+            (true, true, Some(quiet)),
+            "the last frame of preparing is quiet again",
+        );
+        assert!(app.world().get::<Outlined>(other).is_some());
+
+        app.update();
+        assert_eq!(drawn(&app, view), (false, false, None));
+        for mesh in [part, other] {
+            assert!(app.world().get::<RenderLayers>(mesh).is_none());
+        }
+    }
+
+    /// A view prepares from what it draws, and only its own mask takes it:
+    /// a mesh on a layer the preparing view does not draw is left alone, and
+    /// another view's mask is not touched.
+    #[test]
+    fn preparing_fills_only_the_preparing_views_mask() {
+        let (mut world, layered, bare, [on_default, _]) = world();
+        world.entity_mut(on_default).insert(PrepareOutline);
+        world.run_system_once(mark_selection).unwrap();
+        assert_eq!(
+            world.get::<RenderLayers>(bare),
+            Some(&RenderLayers::default().with(ON_DEFAULT.mask)),
+        );
+        assert_eq!(
+            world.get::<RenderLayers>(layered),
+            Some(&RenderLayers::layer(2)),
+        );
+        assert!(world.get::<Outlined>(layered).is_none());
+        for _ in 1..PREPARE_FRAMES {
+            world.run_system_once(mark_selection).unwrap();
+        }
+        assert!(world.get::<Outlined>(bare).is_some(), "still preparing");
+        world.run_system_once(mark_selection).unwrap();
+        assert!(world.get::<RenderLayers>(bare).is_none());
+        assert!(world.get::<Outlined>(bare).is_none());
+    }
+
     /// The mask is a target WebGL2 can draw into: one whose main textures
     /// need no second view format.
     #[test]
@@ -992,8 +1298,10 @@ mod tests {
             overlay: Entity::PLACEHOLDER,
             mask: Handle::default(),
             material: Handle::default(),
+            quiet: Handle::default(),
             selecting: false,
             highlight: None,
+            preparing: 0,
         }
     }
 
