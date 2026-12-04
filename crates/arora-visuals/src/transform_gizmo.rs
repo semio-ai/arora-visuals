@@ -173,6 +173,11 @@ pub struct TransformGizmo {
     pub axes: [Dir3; 3],
     /// The X, Y and Z handles' colours.
     pub colours: [Color; 3],
+    /// The X, Y and Z rings' colours, where they are not their axes'. A ring
+    /// turns about its axis while the axis's arrow and square move along it,
+    /// so a host colouring each handle by what it edits can give the rings
+    /// colours of their own. `None` draws each ring in its axis's colour.
+    pub ring_colours: Option<[Color; 3]>,
     /// Write each drag onto the target. Without it the gizmo only reports.
     pub apply: bool,
     /// While a handle is held, show the dashed line along each axis it
@@ -207,6 +212,15 @@ pub struct TransformGizmo {
 }
 
 impl TransformGizmo {
+    /// The colour `handle` is drawn in: a ring's own where the gizmo gives
+    /// rings colours of their own, otherwise its axis's.
+    pub fn handle_colour(&self, handle: GizmoHandle) -> Color {
+        match (handle, self.ring_colours) {
+            (GizmoHandle::Ring(axis), Some(rings)) => rings[axis],
+            _ => self.colours[handle.axis()],
+        }
+    }
+
     /// A gizmo on `target`, seen through `camera`, with every mode, in world
     /// space, reaching a quarter of a metre, in Studio's axis colours.
     ///
@@ -223,6 +237,7 @@ impl TransformGizmo {
             offset: Transform::IDENTITY,
             axes: [Dir3::X, Dir3::Y, Dir3::Z],
             colours: AXIS_COLOURS,
+            ring_colours: None,
             apply: true,
             guides: true,
             key: String::new(),
@@ -633,6 +648,7 @@ pub(crate) struct Facing(Vec3);
 struct Built {
     modes: TransformModes,
     colours: [Color; 3],
+    ring_colours: Option<[Color; 3]>,
 }
 
 /// A drag in progress.
@@ -861,6 +877,7 @@ fn build_parts(
         let wanted = Built {
             modes: gizmo.modes,
             colours: gizmo.colours,
+            ring_colours: gizmo.ring_colours,
         };
         if built == Some(&wanted) {
             continue;
@@ -896,7 +913,7 @@ fn build_parts(
             if !handle.mode().is_some_and(|mode| gizmo.modes.has(mode)) {
                 continue;
             }
-            let colour = gizmo.colours[handle.axis()];
+            let colour = gizmo.handle_colour(handle);
             match handle {
                 GizmoHandle::Arrow(_) => {
                     let look = material(colour, OPACITY);
@@ -2094,14 +2111,23 @@ fn place_parts(
             Some((held, handle)) if held == entity && gizmo.guides => guided(handle),
             _ => Vec::new(),
         };
-        let line = |axis: usize| AxisLine {
-            direction: Dir3::new(place.axes * axis_vector(axis)).unwrap_or(Dir3::X),
-            reach: GUIDE_REACH,
-            both_ways: true,
-            size: gizmo.size,
-            camera: Some(gizmo.camera),
-            colour: gizmo.colours[axis].with_alpha(gizmo.colours[axis].alpha() * gizmo.opacity),
-            style: LineStyle::GUIDE,
+        // A guide is in the colour of the handle that shows it: a ring's own,
+        // where it has one, or its axis's.
+        let held = pointer.dragging.map(|(_, handle)| handle);
+        let line = |axis: usize| {
+            let colour = match held {
+                Some(GizmoHandle::Ring(_)) => gizmo.handle_colour(GizmoHandle::Ring(axis)),
+                _ => gizmo.colours[axis],
+            };
+            AxisLine {
+                direction: Dir3::new(place.axes * axis_vector(axis)).unwrap_or(Dir3::X),
+                reach: GUIDE_REACH,
+                both_ways: true,
+                size: gizmo.size,
+                camera: Some(gizmo.camera),
+                colour: colour.with_alpha(colour.alpha() * gizmo.opacity),
+                style: LineStyle::GUIDE,
+            }
         };
         let mut present = Vec::new();
         for (guide, axis, parent, mut shown, mut guide_global) in &mut guides {

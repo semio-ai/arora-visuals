@@ -372,6 +372,11 @@ pub enum Control {
         /// absent.
         #[serde(default)]
         colors: Option<[String; 3]>,
+        /// The X, Y and Z rings' CSS hex colours, where they are not their
+        /// axes' ([`TransformGizmo::ring_colours`]); each ring in its axis's
+        /// colour when absent.
+        #[serde(default, rename = "ringColors")]
+        ring_colors: Option<[String; 3]>,
         /// Its size; its view's when absent ([`ControlSize`]).
         #[serde(default)]
         size: Option<GizmoSize>,
@@ -437,6 +442,10 @@ pub enum ControlCommand {
         color: Option<String>,
         #[serde(default)]
         colors: Option<[String; 3]>,
+        /// The rings' colours from now on ([`TransformGizmo::ring_colours`]).
+        /// To draw them in their axes' colours again, send those.
+        #[serde(default, rename = "ringColors")]
+        ring_colors: Option<[String; 3]>,
         #[serde(default)]
         local: Option<bool>,
         #[serde(default)]
@@ -1567,6 +1576,7 @@ fn carry_out(
                         modes,
                         local,
                         colors,
+                        ring_colors,
                         size,
                         face_viewer,
                     } => {
@@ -1594,6 +1604,7 @@ fn carry_out(
                             .spawn(TransformGizmo {
                                 key: key.clone(),
                                 colours: colors.as_ref().and_then(colours).unwrap_or(base.colours),
+                                ring_colours: ring_colors.as_ref().and_then(colours),
                                 modes,
                                 space: if local {
                                     GizmoSpace::Local
@@ -1731,6 +1742,7 @@ fn carry_out(
                 key,
                 color,
                 colors,
+                ring_colors,
                 local,
                 opacity,
                 interactive,
@@ -1759,6 +1771,7 @@ fn carry_out(
                                 key,
                                 color,
                                 colors,
+                                ring_colors,
                                 local,
                                 opacity,
                                 interactive,
@@ -1813,6 +1826,9 @@ fn carry_out(
                     if let Some(colours) = colors.as_ref().and_then(colours) {
                         gizmo.colours = colours;
                     }
+                    if let Some(rings) = ring_colors.as_ref().and_then(colours) {
+                        gizmo.ring_colours = Some(rings);
+                    }
                     if let Some(local) = local {
                         gizmo.space = if local {
                             GizmoSpace::Local
@@ -1825,6 +1841,7 @@ fn carry_out(
                     }
                     if color.is_some()
                         && colors.is_none()
+                        && ring_colors.is_none()
                         && local.is_none()
                         && face_viewer.is_none()
                         && !common
@@ -1842,7 +1859,10 @@ fn carry_out(
                         gizmo.colour = colour;
                     }
                     if color.is_none()
-                        && (colors.is_some() || local.is_some() || face_viewer.is_some())
+                        && (colors.is_some()
+                            || ring_colors.is_some()
+                            || local.is_some()
+                            || face_viewer.is_some())
                         && !common
                     {
                         log::warn!("{key:?} is a joint control; give it a color");
@@ -2616,6 +2636,7 @@ mod tests {
                     colors: None,
                     size: None,
                     face_viewer: false,
+                    ring_colors: None,
                 },
             ),
         );
@@ -2710,6 +2731,7 @@ mod tests {
             colors: None,
             size: None,
             face_viewer: false,
+            ring_colors: None,
         }
     }
 
@@ -2777,6 +2799,7 @@ mod tests {
             colors: None,
             size,
             face_viewer: false,
+            ring_colors: None,
         };
         send(&mut app, add("viewed", whole(None)));
         send(&mut app, add("own", whole(Some(GizmoSize::World(1.0)))));
@@ -2804,6 +2827,7 @@ mod tests {
                 interactive: None,
                 size: Some(GizmoSize::Pixels(40.0)),
                 face_viewer: None,
+                ring_colors: None,
             },
         );
         assert_eq!(size_of(&app, "viewed"), GizmoSize::Pixels(40.0));
@@ -2868,6 +2892,7 @@ mod tests {
             colors: None,
             size: None,
             face_viewer: false,
+            ring_colors: None,
         }
     }
 
@@ -3090,6 +3115,7 @@ mod tests {
             interactive: None,
             size: None,
             face_viewer,
+            ring_colors: None,
         };
         send(&mut app, configure(Some(true)));
         assert!(facing(&app));
@@ -3110,6 +3136,57 @@ mod tests {
                 .unwrap()
                 .face_viewer,
             "asked on its add"
+        );
+    }
+
+    /// A transform control's rings take colours of their own when configured
+    /// with them, its other handles keeping their axes'; a gizmo without them
+    /// draws each ring in its axis's colour.
+    #[test]
+    fn a_transform_control_s_rings_take_colours_of_their_own() {
+        let (mut app, body) = scene();
+        robot(&mut app, body);
+        let hex = |s: &str| s.to_string();
+        let gizmo = add_goal(
+            &mut app,
+            "goal",
+            Some([hex("#ff0000"), hex("#00ff00"), hex("#0000ff")]),
+        );
+        let drawn = |app: &App, handle| {
+            app.world()
+                .get::<TransformGizmo>(gizmo)
+                .unwrap()
+                .handle_colour(handle)
+        };
+        assert_eq!(drawn(&app, GizmoHandle::Ring(0)), red());
+        send(
+            &mut app,
+            ControlCommand::Configure {
+                key: "goal".into(),
+                color: None,
+                colors: None,
+                ring_colors: Some([hex("#00ff00"), hex("#0000ff"), hex("#ff0000")]),
+                local: None,
+                opacity: None,
+                interactive: None,
+                size: None,
+                face_viewer: None,
+            },
+        );
+        assert_eq!(
+            drawn(&app, GizmoHandle::Ring(0)),
+            Srgba::hex("#00ff00").unwrap().into()
+        );
+        assert_eq!(drawn(&app, GizmoHandle::Ring(2)), red());
+        assert_eq!(
+            drawn(&app, GizmoHandle::Arrow(0)),
+            red(),
+            "an arrow keeps its axis's"
+        );
+        assert_eq!(
+            drawn(&app, GizmoHandle::Plane(0)),
+            red(),
+            "a square keeps its axis's"
         );
     }
 
@@ -3141,6 +3218,7 @@ mod tests {
                 interactive: None,
                 size: None,
                 face_viewer: None,
+                ring_colors: None,
             },
         );
         let configured = app.world().get::<TransformGizmo>(gizmo).unwrap();
@@ -3160,6 +3238,7 @@ mod tests {
                 interactive: None,
                 size: None,
                 face_viewer: None,
+                ring_colors: None,
             },
         );
         assert_eq!(
@@ -3237,6 +3316,7 @@ mod tests {
                     interactive: None,
                     size: None,
                     face_viewer: None,
+                    ring_colors: None,
                 },
             ],
         );
@@ -3276,6 +3356,7 @@ mod tests {
                 interactive: None,
                 size: None,
                 face_viewer: None,
+                ring_colors: None,
             },
         );
         send(
@@ -3328,6 +3409,7 @@ mod tests {
             interactive,
             size: None,
             face_viewer: None,
+            ring_colors: None,
         }
     }
 
@@ -3779,6 +3861,7 @@ mod tests {
                     colors: None,
                     size: None,
                     face_viewer: false,
+                    ring_colors: None,
                 },
             ),
         );
@@ -3874,6 +3957,7 @@ mod tests {
             colors: None,
             size: None,
             face_viewer: false,
+            ring_colors: None,
         };
         send(&mut app, add("head", on("head")));
         send(&mut app, add("none", on("no such element")));
@@ -3908,6 +3992,7 @@ mod tests {
                     colors: None,
                     size: None,
                     face_viewer: false,
+                    ring_colors: None,
                 },
             ),
         );
@@ -3978,6 +4063,7 @@ mod tests {
             colors: None,
             size: None,
             face_viewer: false,
+            ring_colors: None,
         };
         let pose = Pose {
             position: [1.0, 2.0, 3.0],
@@ -4068,6 +4154,7 @@ mod tests {
             colors: None,
             size: None,
             face_viewer: false,
+            ring_colors: None,
         };
         let element = |id: &str| Target::Element {
             instance: "face".into(),
@@ -4209,6 +4296,7 @@ mod tests {
             colors: None,
             size: None,
             face_viewer: false,
+            ring_colors: None,
         };
         send(&mut app, add("k", whole("face")));
         let old = only::<TransformGizmo>(&mut app).expect("on the face");
@@ -4264,6 +4352,7 @@ mod tests {
             colors: None,
             size: None,
             face_viewer: false,
+            ring_colors: None,
         };
         let to = Pose {
             position: [5.0, 0.0, 0.0],
@@ -4812,6 +4901,7 @@ mod tests {
             colors: None,
             size: None,
             face_viewer: false,
+            ring_colors: None,
         };
         queue(
             &mut app,
@@ -5103,6 +5193,7 @@ mod tests {
             colors: None,
             size: None,
             face_viewer: false,
+            ring_colors: None,
         };
         let mut app = bare();
         app.world_mut().spawn(ControlCamera);
@@ -5174,6 +5265,7 @@ mod tests {
                     colors: None,
                     size: None,
                     face_viewer: false,
+                    ring_colors: None,
                 },
             ),
         );
