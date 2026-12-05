@@ -707,6 +707,12 @@ pub struct ControlEvent {
     pub gesture: u32,
     /// The modifier keys held when it was sent.
     pub modifiers: Modifiers,
+    /// The handle the drag is on, which says what the pose's change is: a
+    /// move along an arrow, a turn about a ring, and so on. A host editing a
+    /// rotation as euler angles reads a ring's index as the angle it turns.
+    /// `Joint` on a joint control's drag; none on a `cancel`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handle: Option<GizmoHandle>,
     /// A joint control's value; none on a `cancel`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<f32>,
@@ -2123,6 +2129,7 @@ fn report_transform_drag(
         phase: drag.phase.into(),
         gesture: drag.gesture,
         modifiers: *modifiers,
+        handle: Some(drag.handle),
         value: None,
         pose: Some(Pose::from_world(
             &world,
@@ -2141,6 +2148,7 @@ fn cancelled(key: &str, gesture: u32, modifiers: Modifiers) -> ControlEvent {
         phase: Phase::Cancel,
         gesture,
         modifiers,
+        handle: None,
         value: None,
         pose: None,
         scale: None,
@@ -2219,6 +2227,7 @@ fn report_joint_drag(
             phase: drag.phase.into(),
             gesture: drag.gesture,
             modifiers: *modifiers,
+            handle: Some(GizmoHandle::Joint),
             value: Some(drag.value),
             pose: None,
             scale: None,
@@ -2546,6 +2555,7 @@ mod tests {
         let events = events(&mut app);
         assert_eq!(events.len(), 1);
         assert_eq!((events[0].key.as_str(), events[0].value), (TILT, Some(0.3)));
+        assert_eq!(events[0].handle, Some(GizmoHandle::Joint));
         assert_eq!(
             *app.world().get::<Transform>(body).unwrap(),
             Transform::default()
@@ -2702,6 +2712,15 @@ mod tests {
         let events = events(&mut app);
         let pose = events[0].pose.expect("a pose");
         assert!(Vec3::from(pose.position).abs_diff_eq(Vec3::new(1.0, 2.0, 4.0), 1e-5));
+        assert_eq!(
+            events[0].handle,
+            Some(GizmoHandle::Arrow(2)),
+            "it names the handle dragged"
+        );
+        assert_eq!(
+            serde_json::to_value(&events[0]).unwrap()["handle"],
+            serde_json::json!({ "Arrow": 2 })
+        );
         assert_eq!(
             *app.world().get::<Transform>(goal).unwrap(),
             at.to_world(&y_up())
@@ -3093,6 +3112,7 @@ mod tests {
                 shift: true,
                 ..default()
             },
+            handle: None,
             value: None,
             pose: None,
             scale: None,
