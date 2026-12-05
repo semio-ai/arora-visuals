@@ -377,6 +377,12 @@ pub enum Control {
         /// colour when absent.
         #[serde(default, rename = "ringColors")]
         ring_colors: Option<[String; 3]>,
+        /// The directions the X, Y and Z rings turn about, where they are not
+        /// their axes' ([`TransformGizmo::ring_axes`]): each `[x, y, z]` in
+        /// the driver's frame, the world's or, if `local`, the target's own.
+        /// Each ring about its axis when absent.
+        #[serde(default, rename = "ringAxes")]
+        ring_axes: Option<[[f32; 3]; 3]>,
         /// Its size; its view's when absent ([`ControlSize`]).
         #[serde(default)]
         size: Option<GizmoSize>,
@@ -423,8 +429,8 @@ pub enum ControlCommand {
         scale: Option<[f32; 3]>,
     },
     /// Changes how a control looks or works, in place: a joint control's
-    /// `color`, a transform control's `colors`, whether it is `local` and
-    /// whether it `faceViewer`s, and
+    /// `color`, a transform control's `colors`, its rings' `ringColors` and
+    /// `ringAxes`, whether it is `local` and whether it `faceViewer`s, and
     /// for either its `size`, its `opacity` and whether it is `interactive`. What is
     /// absent stays as it is, and what the control's kind does not take is
     /// ignored, so one command can recolour controls of both kinds.
@@ -446,6 +452,13 @@ pub enum ControlCommand {
         /// To draw them in their axes' colours again, send those.
         #[serde(default, rename = "ringColors")]
         ring_colors: Option<[String; 3]>,
+        /// The directions the rings turn about from now on
+        /// ([`TransformGizmo::ring_axes`]), as an add takes them. Cheap
+        /// enough to send every frame, as a host whose rings follow euler
+        /// angles does. To turn the rings about their axes again, send
+        /// `[[1, 0, 0], [0, 1, 0], [0, 0, 1]]`.
+        #[serde(default, rename = "ringAxes")]
+        ring_axes: Option<[[f32; 3]; 3]>,
         #[serde(default)]
         local: Option<bool>,
         #[serde(default)]
@@ -694,6 +707,12 @@ pub struct ControlEvent {
     pub gesture: u32,
     /// The modifier keys held when it was sent.
     pub modifiers: Modifiers,
+    /// The handle the drag is on, which says what the pose's change is: a
+    /// move along an arrow, a turn about a ring, and so on. A host editing a
+    /// rotation as euler angles reads a ring's index as the angle it turns.
+    /// `Joint` on a joint control's drag; none on a `cancel`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handle: Option<GizmoHandle>,
     /// A joint control's value; none on a `cancel`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<f32>,
@@ -1154,6 +1173,20 @@ fn colours(hex: &[String; 3]) -> Option<[Color; 3]> {
     Some([colour(&hex[0])?, colour(&hex[1])?, colour(&hex[2])?])
 }
 
+/// Three directions, or `None`, with a warning, if any is not one: zero,
+/// or not finite. One bad axis refuses all three, as one bad colour does,
+/// since the rings are a set.
+fn directions(raw: &[[f32; 3]; 3]) -> Option<[Dir3; 3]> {
+    let parsed = raw.map(|axis| Dir3::new(Vec3::from(axis)).ok());
+    match parsed {
+        [Some(x), Some(y), Some(z)] => Some([x, y, z]),
+        _ => {
+            log::warn!("{raw:?} are not three directions; the rings keep theirs");
+            None
+        }
+    }
+}
+
 /// Fades each control's gizmo evenly from where its fade began to the opacity
 /// its host asked for, over [`FADE_SECS`], asking for frames while any fade
 /// is still under way.
@@ -1577,6 +1610,7 @@ fn carry_out(
                         local,
                         colors,
                         ring_colors,
+                        ring_axes,
                         size,
                         face_viewer,
                     } => {
@@ -1605,6 +1639,7 @@ fn carry_out(
                                 key: key.clone(),
                                 colours: colors.as_ref().and_then(colours).unwrap_or(base.colours),
                                 ring_colours: ring_colors.as_ref().and_then(colours),
+                                ring_axes: ring_axes.as_ref().and_then(directions),
                                 modes,
                                 space: if local {
                                     GizmoSpace::Local
@@ -1743,6 +1778,7 @@ fn carry_out(
                 color,
                 colors,
                 ring_colors,
+                ring_axes,
                 local,
                 opacity,
                 interactive,
@@ -1772,6 +1808,7 @@ fn carry_out(
                                 color,
                                 colors,
                                 ring_colors,
+                                ring_axes,
                                 local,
                                 opacity,
                                 interactive,
@@ -1829,6 +1866,13 @@ fn carry_out(
                     if let Some(rings) = ring_colors.as_ref().and_then(colours) {
                         gizmo.ring_colours = Some(rings);
                     }
+                    // Written only when they differ, so a host sending the
+                    // same axes every frame does not mark the gizmo changed.
+                    if let Some(rings) = ring_axes.as_ref().and_then(directions) {
+                        if gizmo.ring_axes != Some(rings) {
+                            gizmo.ring_axes = Some(rings);
+                        }
+                    }
                     if let Some(local) = local {
                         gizmo.space = if local {
                             GizmoSpace::Local
@@ -1842,6 +1886,7 @@ fn carry_out(
                     if color.is_some()
                         && colors.is_none()
                         && ring_colors.is_none()
+                        && ring_axes.is_none()
                         && local.is_none()
                         && face_viewer.is_none()
                         && !common
@@ -1861,6 +1906,7 @@ fn carry_out(
                     if color.is_none()
                         && (colors.is_some()
                             || ring_colors.is_some()
+                            || ring_axes.is_some()
                             || local.is_some()
                             || face_viewer.is_some())
                         && !common
@@ -2083,6 +2129,7 @@ fn report_transform_drag(
         phase: drag.phase.into(),
         gesture: drag.gesture,
         modifiers: *modifiers,
+        handle: Some(drag.handle),
         value: None,
         pose: Some(Pose::from_world(
             &world,
@@ -2101,6 +2148,7 @@ fn cancelled(key: &str, gesture: u32, modifiers: Modifiers) -> ControlEvent {
         phase: Phase::Cancel,
         gesture,
         modifiers,
+        handle: None,
         value: None,
         pose: None,
         scale: None,
@@ -2179,6 +2227,7 @@ fn report_joint_drag(
             phase: drag.phase.into(),
             gesture: drag.gesture,
             modifiers: *modifiers,
+            handle: Some(GizmoHandle::Joint),
             value: Some(drag.value),
             pose: None,
             scale: None,
@@ -2506,6 +2555,7 @@ mod tests {
         let events = events(&mut app);
         assert_eq!(events.len(), 1);
         assert_eq!((events[0].key.as_str(), events[0].value), (TILT, Some(0.3)));
+        assert_eq!(events[0].handle, Some(GizmoHandle::Joint));
         assert_eq!(
             *app.world().get::<Transform>(body).unwrap(),
             Transform::default()
@@ -2637,6 +2687,7 @@ mod tests {
                     size: None,
                     face_viewer: false,
                     ring_colors: None,
+                    ring_axes: None,
                 },
             ),
         );
@@ -2661,6 +2712,15 @@ mod tests {
         let events = events(&mut app);
         let pose = events[0].pose.expect("a pose");
         assert!(Vec3::from(pose.position).abs_diff_eq(Vec3::new(1.0, 2.0, 4.0), 1e-5));
+        assert_eq!(
+            events[0].handle,
+            Some(GizmoHandle::Arrow(2)),
+            "it names the handle dragged"
+        );
+        assert_eq!(
+            serde_json::to_value(&events[0]).unwrap()["handle"],
+            serde_json::json!({ "Arrow": 2 })
+        );
         assert_eq!(
             *app.world().get::<Transform>(goal).unwrap(),
             at.to_world(&y_up())
@@ -2732,6 +2792,7 @@ mod tests {
             size: None,
             face_viewer: false,
             ring_colors: None,
+            ring_axes: None,
         }
     }
 
@@ -2800,6 +2861,7 @@ mod tests {
             size,
             face_viewer: false,
             ring_colors: None,
+            ring_axes: None,
         };
         send(&mut app, add("viewed", whole(None)));
         send(&mut app, add("own", whole(Some(GizmoSize::World(1.0)))));
@@ -2828,6 +2890,7 @@ mod tests {
                 size: Some(GizmoSize::Pixels(40.0)),
                 face_viewer: None,
                 ring_colors: None,
+                ring_axes: None,
             },
         );
         assert_eq!(size_of(&app, "viewed"), GizmoSize::Pixels(40.0));
@@ -2893,6 +2956,7 @@ mod tests {
             size: None,
             face_viewer: false,
             ring_colors: None,
+            ring_axes: None,
         }
     }
 
@@ -3048,6 +3112,7 @@ mod tests {
                 shift: true,
                 ..default()
             },
+            handle: None,
             value: None,
             pose: None,
             scale: None,
@@ -3116,6 +3181,7 @@ mod tests {
             size: None,
             face_viewer,
             ring_colors: None,
+            ring_axes: None,
         };
         send(&mut app, configure(Some(true)));
         assert!(facing(&app));
@@ -3166,6 +3232,7 @@ mod tests {
                 color: None,
                 colors: None,
                 ring_colors: Some([hex("#00ff00"), hex("#0000ff"), hex("#ff0000")]),
+                ring_axes: None,
                 local: None,
                 opacity: None,
                 interactive: None,
@@ -3188,6 +3255,62 @@ mod tests {
             red(),
             "a square keeps its axis's"
         );
+    }
+
+    /// A transform control's rings take the axes it is added with and those
+    /// it is configured with, as the driver writes them; a set with an axis
+    /// that is no direction changes nothing, and the same set sent again
+    /// leaves the gizmo unchanged, so a host may send them every frame.
+    #[test]
+    fn a_transform_control_s_rings_take_axes_of_their_own() {
+        let (mut app, body) = scene();
+        robot(&mut app, body);
+        let read =
+            |json: serde_json::Value| -> ControlCommand { serde_json::from_value(json).unwrap() };
+        send(
+            &mut app,
+            read(serde_json::json!({
+                "op": "add",
+                "key": "goal",
+                "control": {
+                    "kind": "transform",
+                    "target": { "kind": "goal", "pose": { "position": [0, 0, 1] } },
+                    "ringAxes": [[1, 0, 0], [0, 0.6, 0.8], [0, 0, 2]],
+                },
+            })),
+        );
+        let gizmo = only::<TransformGizmo>(&mut app).expect("a transform control");
+        let rings = |app: &App| app.world().get::<TransformGizmo>(gizmo).unwrap().ring_axes;
+        let dir = |x: f32, y: f32, z: f32| Dir3::new(Vec3::new(x, y, z)).unwrap();
+        assert_eq!(
+            rings(&app),
+            Some([dir(1.0, 0.0, 0.0), dir(0.0, 0.6, 0.8), Dir3::Z])
+        );
+
+        let configure = |axes: serde_json::Value| {
+            read(serde_json::json!({ "op": "configure", "key": "goal", "ringAxes": axes }))
+        };
+        let tilted = serde_json::json!([[0.8, 0.6, 0], [0, 1, 0], [0, 0, 1]]);
+        send(&mut app, configure(tilted.clone()));
+        let expected = Some([dir(0.8, 0.6, 0.0), Dir3::Y, Dir3::Z]);
+        assert_eq!(rings(&app), expected);
+
+        send(
+            &mut app,
+            configure(serde_json::json!([[0, 0, 0], [0, 1, 0], [0, 0, 1]])),
+        );
+        assert_eq!(rings(&app), expected, "a zero axis changes nothing");
+
+        let changed = |app: &App| {
+            app.world()
+                .entity(gizmo)
+                .get_change_ticks::<TransformGizmo>()
+                .unwrap()
+                .changed
+        };
+        let before = changed(&app);
+        send(&mut app, configure(tilted));
+        assert_eq!(changed(&app), before, "the same axes again change nothing");
     }
 
     /// A control takes the host's colours when added, and changes them, and
@@ -3219,6 +3342,7 @@ mod tests {
                 size: None,
                 face_viewer: None,
                 ring_colors: None,
+                ring_axes: None,
             },
         );
         let configured = app.world().get::<TransformGizmo>(gizmo).unwrap();
@@ -3239,6 +3363,7 @@ mod tests {
                 size: None,
                 face_viewer: None,
                 ring_colors: None,
+                ring_axes: None,
             },
         );
         assert_eq!(
@@ -3317,6 +3442,7 @@ mod tests {
                     size: None,
                     face_viewer: None,
                     ring_colors: None,
+                    ring_axes: None,
                 },
             ],
         );
@@ -3357,6 +3483,7 @@ mod tests {
                 size: None,
                 face_viewer: None,
                 ring_colors: None,
+                ring_axes: None,
             },
         );
         send(
@@ -3410,6 +3537,7 @@ mod tests {
             size: None,
             face_viewer: None,
             ring_colors: None,
+            ring_axes: None,
         }
     }
 
@@ -3862,6 +3990,7 @@ mod tests {
                     size: None,
                     face_viewer: false,
                     ring_colors: None,
+                    ring_axes: None,
                 },
             ),
         );
@@ -3958,6 +4087,7 @@ mod tests {
             size: None,
             face_viewer: false,
             ring_colors: None,
+            ring_axes: None,
         };
         send(&mut app, add("head", on("head")));
         send(&mut app, add("none", on("no such element")));
@@ -3993,6 +4123,7 @@ mod tests {
                     size: None,
                     face_viewer: false,
                     ring_colors: None,
+                    ring_axes: None,
                 },
             ),
         );
@@ -4064,6 +4195,7 @@ mod tests {
             size: None,
             face_viewer: false,
             ring_colors: None,
+            ring_axes: None,
         };
         let pose = Pose {
             position: [1.0, 2.0, 3.0],
@@ -4155,6 +4287,7 @@ mod tests {
             size: None,
             face_viewer: false,
             ring_colors: None,
+            ring_axes: None,
         };
         let element = |id: &str| Target::Element {
             instance: "face".into(),
@@ -4297,6 +4430,7 @@ mod tests {
             size: None,
             face_viewer: false,
             ring_colors: None,
+            ring_axes: None,
         };
         send(&mut app, add("k", whole("face")));
         let old = only::<TransformGizmo>(&mut app).expect("on the face");
@@ -4353,6 +4487,7 @@ mod tests {
             size: None,
             face_viewer: false,
             ring_colors: None,
+            ring_axes: None,
         };
         let to = Pose {
             position: [5.0, 0.0, 0.0],
@@ -4902,6 +5037,7 @@ mod tests {
             size: None,
             face_viewer: false,
             ring_colors: None,
+            ring_axes: None,
         };
         queue(
             &mut app,
@@ -5194,6 +5330,7 @@ mod tests {
             size: None,
             face_viewer: false,
             ring_colors: None,
+            ring_axes: None,
         };
         let mut app = bare();
         app.world_mut().spawn(ControlCamera);
@@ -5266,6 +5403,7 @@ mod tests {
                     size: None,
                     face_viewer: false,
                     ring_colors: None,
+                    ring_axes: None,
                 },
             ),
         );
