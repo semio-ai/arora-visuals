@@ -1151,8 +1151,9 @@ fn placement(
 /// The points marking how far a gizmo's shown handles reach in the world:
 /// its centre, the tip of each axis's handles on the side they face where it
 /// moves or scales, and each ring all the way round, the ring in hand
-/// (`held`, from [`held_ring`]) where it is drawn, three points at each of
-/// [`RING_SAMPLES`] places round it. What the overlay boxes a gizmo by.
+/// (`held`, from [`held_ring`]) where it is drawn, two points at each of
+/// [`RING_SAMPLES`] places round it that hold its whole tube between them.
+/// What the overlay boxes a gizmo by.
 pub(crate) fn reach_points(
     gizmo: &TransformGizmo,
     facing: &Facing,
@@ -1178,24 +1179,24 @@ pub(crate) fn reach_points(
         }
     }
     // A ring seen at an angle bulges past the points where it crosses the
-    // axes, so each is sampled around its circle: out to its tube's edge in
-    // its own plane, and a tube's width to either side of that plane, which
-    // is all of a ring seen edge-on.
+    // axes, so each is boxed by points all the way round it that hold its
+    // whole tube from any side. At each sample, a point stands a tube's width
+    // to either side of the ring's plane, at the tube's outer edge, and all
+    // are pushed out by 1/cos(π/n) so the polygon between the samples holds
+    // the circle. Along any direction they then reach at least as far as the
+    // tube: a direction's in-plane and across-plane shares add up to no less
+    // than the whole of it.
     if gizmo.shows(TransformMode::Rotate) {
-        let radius = RING_RADIUS * place.unit;
-        let tube = TUBE[1] * place.unit;
+        let circumscribe = (std::f32::consts::PI / RING_SAMPLES as f32).cos().recip();
+        let radius = (RING_RADIUS + TUBE[1]) * circumscribe * place.unit;
+        let tube = TUBE[1] * circumscribe * place.unit;
         for axis in place.rings {
             let u = axis.any_orthonormal_vector();
             let v = axis.cross(u);
             for step in 0..RING_SAMPLES {
                 let angle = step as f32 * std::f32::consts::TAU / RING_SAMPLES as f32;
-                let out = u * angle.cos() + v * angle.sin();
-                let centre = place.origin + out * radius;
-                points.extend([
-                    centre + out * tube,
-                    centre + axis * tube,
-                    centre - axis * tube,
-                ]);
+                let rim = place.origin + (u * angle.cos() + v * angle.sin()) * radius;
+                points.extend([rim + axis * tube, rim - axis * tube]);
             }
         }
     }
@@ -3663,45 +3664,33 @@ mod tests {
     /// The points a gizmo is boxed by go round each ring where it is drawn,
     /// about its own axis, and a gizmo that only turns reaches no further
     /// than its rings: seen side on to rings that share a plane, its box is
-    /// a ring's tube thick.
+    /// about a ring's tube thick.
     #[test]
     fn a_gizmo_is_boxed_by_its_rings_about_their_own_axes() {
         let gizmo = TransformGizmo {
             only: Some(TransformMode::Rotate),
             ring_axes: Some([Dir3::Z; 3]),
+            size: GizmoSize::World(1.0),
             ..TransformGizmo::new(Entity::PLACEHOLDER, Entity::PLACEHOLDER)
         };
-        let camera = (&Camera::default(), &GlobalTransform::IDENTITY);
-        let reach = |held| {
-            reach_points(
-                &gizmo,
-                &Facing(Vec3::ONE),
-                &GlobalTransform::IDENTITY,
-                camera,
-                held,
-            )
-            .unwrap()
-        };
-        let along = |points: &[Vec3], axis: Vec3| {
-            points
-                .iter()
-                .map(|point| point.dot(axis).abs())
-                .fold(0.0, f32::max)
-        };
-        let per_ring = 3 * RING_SAMPLES;
+        let reach = |held| ring_reach(&gizmo, held);
+        let per_ring = 2 * RING_SAMPLES;
+        // How far past the tube the bound may stand: the samples' polygon
+        // pushed out to hold the circle between them.
+        let slack = 1.0 / (std::f32::consts::PI / RING_SAMPLES as f32).cos();
+        let near = |reached: f32, tube: f32| reached >= tube && reached <= tube * slack + 1e-6;
 
         // Rotation alone has no tips along the axes: after the centre come
         // the rings', and nothing else.
         let points = reach(None);
         assert_eq!(points.len(), 1 + 3 * per_ring);
         // Every ring lies across Z, so side on the box is the rings' tube
-        // thick and no thicker, out to their tube's edge across.
-        let across = along(&points, Vec3::X);
-        let tube = across * TUBE[1] / (RING_RADIUS + TUBE[1]);
-        assert!((along(&points, Vec3::Y) - across).abs() < 1e-4);
+        // thick, out to their tube's edge across.
+        let along = |points: &[Vec3], axis: Vec3| extent(points, axis);
+        assert!(near(along(&points, Vec3::X), RING_RADIUS + TUBE[1]));
         assert!(
-            (along(&points, Vec3::Z) - tube).abs() < 1e-5,
-            "{} deep, not {tube}",
+            near(along(&points, Vec3::Z), TUBE[1]),
+            "{}",
             along(&points, Vec3::Z)
         );
 
@@ -3710,11 +3699,79 @@ mod tests {
         let points = reach(Some((0, Vec3::X)));
         let (held, others) = points[1..].split_at(per_ring);
         assert!(
-            (along(held, Vec3::X) - tube).abs() < 1e-5,
+            near(along(held, Vec3::X), TUBE[1]),
             "the ring in hand lies across X"
         );
         assert!(along(held, Vec3::Z) > 0.1);
-        assert!((along(others, Vec3::Z) - tube).abs() < 1e-5);
+        assert!(near(along(others, Vec3::Z), TUBE[1]));
+    }
+
+    /// Rings seen at a slant are boxed out to their whole tube, which bulges
+    /// past the tube's edge in the ring's plane and a tube's width across it:
+    /// in every direction the box reaches at least as far as the tube, and
+    /// no further than a square-sectioned tube about a circle just outside
+    /// the ring's would.
+    #[test]
+    fn a_slanted_ring_is_boxed_out_to_its_whole_tube() {
+        for normal in [
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::new(-0.3, 1.0, 0.1),
+        ] {
+            let axis = Dir3::new(normal).unwrap();
+            let gizmo = TransformGizmo {
+                only: Some(TransformMode::Rotate),
+                ring_axes: Some([axis; 3]),
+                size: GizmoSize::World(1.0),
+                ..TransformGizmo::new(Entity::PLACEHOLDER, Entity::PLACEHOLDER)
+            };
+            let points = ring_reach(&gizmo, None);
+            let slack = 1.0 / (std::f32::consts::PI / RING_SAMPLES as f32).cos();
+            for step in 0..64 {
+                let (sin, cos) = (step as f32 * 0.37).sin_cos();
+                let toward =
+                    Vec3::new(cos * (step as f32 * 0.61).cos(), sin, cos * 0.5).normalize();
+                let across = toward.dot(*axis).abs();
+                let in_plane = (1.0 - across * across).max(0.0).sqrt();
+                // How far a ring's tube reaches along a direction: its
+                // circle's reach in the ring's plane, and the tube all round.
+                let tube = RING_RADIUS * in_plane + TUBE[1];
+                let reached = extent(&points, toward);
+                assert!(
+                    reached >= tube - 1e-6,
+                    "about {normal}, toward {toward}: {reached} short of {tube}"
+                );
+                // The bound's tube is square in section, so it stands past
+                // a round tube's surface by up to a corner's reach, besides
+                // the samples' polygon being pushed out to hold the circle.
+                let corner = TUBE[1] * (std::f32::consts::SQRT_2 - 1.0);
+                assert!(
+                    reached <= (tube + corner) * slack + 1e-6,
+                    "about {normal}, toward {toward}: {reached}"
+                );
+            }
+        }
+    }
+
+    /// The points a turn-only `gizmo` at the origin is boxed by, the ring in
+    /// hand `held`.
+    fn ring_reach(gizmo: &TransformGizmo, held: Option<(usize, Vec3)>) -> Vec<Vec3> {
+        reach_points(
+            gizmo,
+            &Facing(Vec3::ONE),
+            &GlobalTransform::IDENTITY,
+            (&Camera::default(), &GlobalTransform::IDENTITY),
+            held,
+        )
+        .unwrap()
+    }
+
+    /// How far out from the origin `points` reach along `toward`, either way.
+    fn extent(points: &[Vec3], toward: Vec3) -> f32 {
+        points
+            .iter()
+            .map(|point| point.dot(toward).abs())
+            .fold(0.0, f32::max)
     }
 
     /// The ring in hand is the one the pointer is dragging on that gizmo,
