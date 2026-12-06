@@ -454,9 +454,10 @@ pub enum ControlCommand {
         ring_colors: Option<[String; 3]>,
         /// The directions the rings turn about from now on
         /// ([`TransformGizmo::ring_axes`]), as an add takes them. Cheap
-        /// enough to send every frame, as a host whose rings follow euler
-        /// angles does. To turn the rings about their axes again, send
-        /// `[[1, 0, 0], [0, 1, 0], [0, 0, 1]]`.
+        /// enough to send every frame they move, as a host whose rings follow
+        /// euler angles does, but each configure wakes the scene for a frame,
+        /// so send them only when they change. To turn the rings about their
+        /// axes again, send `[[1, 0, 0], [0, 1, 0], [0, 0, 1]]`.
         #[serde(default, rename = "ringAxes")]
         ring_axes: Option<[[f32; 3]; 3]>,
         #[serde(default)]
