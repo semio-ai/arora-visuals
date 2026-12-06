@@ -60,6 +60,38 @@ use crate::view_layer::{
 /// encoding leaves alpha as it is.
 const MASK_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
 
+/// Sampling work for a selected outline. Both keep the same line width and
+/// colour; an empty selection never draws the composite.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutlineSamples {
+    /// Three rings of sixteen samples, plus the centre.
+    #[default]
+    Full,
+    /// Eight samples at the line's outer radius, plus the centre.
+    Reduced,
+}
+
+impl OutlineSamples {
+    fn rings(self) -> u32 {
+        match self {
+            Self::Full => 3,
+            Self::Reduced => 1,
+        }
+    }
+
+    fn steps(self) -> u32 {
+        match self {
+            Self::Full => 16,
+            Self::Reduced => 8,
+        }
+    }
+
+    /// The maximum mask reads per fragment, including the centre.
+    pub fn count(self) -> u32 {
+        1 + self.rings() * self.steps()
+    }
+}
+
 /// Outline this camera's view of the selection.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct OutlineView {
@@ -74,6 +106,8 @@ pub struct OutlineView {
     /// Like the line, the fill shows through whatever stands in front of the
     /// selection.
     pub fill: f32,
+    /// Sampling work; full sampling unless the host asks for reduced.
+    pub samples: OutlineSamples,
 }
 
 impl Default for OutlineView {
@@ -84,6 +118,7 @@ impl Default for OutlineView {
             colour: Color::WHITE,
             width: 3.0,
             fill: 0.0,
+            samples: OutlineSamples::Full,
         }
     }
 }
@@ -139,7 +174,8 @@ pub struct OutlineUniform {
     /// In physical pixels.
     pub width: f32,
     pub fill: f32,
-    pub _padding: Vec2,
+    pub rings: u32,
+    pub steps: u32,
 }
 
 /// The overlay's material; see `outline.wesl`.
@@ -274,6 +310,7 @@ fn attach_outline(
                     // Before the view, so the mask is drawn before it is read.
                     order: camera.order - 1,
                     clear_color: ClearColorConfig::Custom(Color::NONE),
+                    is_active: false,
                     ..default()
                 },
                 // At the view's scale factor, so a projection Bevy sizes
@@ -294,7 +331,9 @@ fn attach_outline(
         let overlay = commands
             .spawn((
                 Mesh3d(meshes.add(Rectangle::new(1.0, 1.0))),
-                MeshMaterial3d(material.clone()),
+                // No material until there is something to outline: an empty
+                // selection must not enter the transparent render phase.
+                Visibility::Hidden,
                 Transform::IDENTITY,
                 only(given.aids),
                 NotShadowCaster,
@@ -341,7 +380,8 @@ fn uniform(settings: &OutlineView, highlight: Option<Highlight>, scale: f32) -> 
         colour: LinearRgba::from(highlight.colour.unwrap_or(settings.colour)).to_vec4(),
         width: highlight.width.unwrap_or(settings.width) * scale,
         fill: highlight.fill.unwrap_or(settings.fill),
-        ..default()
+        rings: settings.samples.rings(),
+        steps: settings.samples.steps(),
     }
 }
 
@@ -449,12 +489,16 @@ fn mark_selection(
 /// a panel masks what it draws.
 #[allow(clippy::type_complexity)]
 fn sync_mask(
+    mut commands: Commands,
     views: Query<(&Camera, &Projection, &OutlineView, &OutlineParts)>,
     mut cameras: Query<
         (&mut Camera, &mut Projection, &mut RenderTarget),
         (With<OutlineMask>, Without<OutlineParts>),
     >,
-    mut overlays: Query<&mut Visibility, With<OutlineOverlay>>,
+    mut overlays: Query<
+        (&mut Visibility, Option<&MeshMaterial3d<OutlineMaterial>>),
+        With<OutlineOverlay>,
+    >,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<OutlineMaterial>>,
 ) {
@@ -463,12 +507,24 @@ fn sync_mask(
         // the mask pass and the quad's dozens of samples a pixel would be
         // paid for nothing; both stand down until a selection appears.
         let selecting = parts.selecting;
-        if let Ok(mut visibility) = overlays.get_mut(parts.overlay) {
+        if let Ok((mut visibility, material)) = overlays.get_mut(parts.overlay) {
             visibility.set_if_neq(if selecting {
                 Visibility::Inherited
             } else {
                 Visibility::Hidden
             });
+            // Visibility keeps the mask and overlay in step in this frame.
+            // Withholding the material as well means an empty composite has
+            // no draw to queue, including the frame the parts are created.
+            if selecting && material.is_none() {
+                commands
+                    .entity(parts.overlay)
+                    .insert(MeshMaterial3d(parts.material.clone()));
+            } else if !selecting && material.is_some() {
+                commands
+                    .entity(parts.overlay)
+                    .remove::<MeshMaterial3d<OutlineMaterial>>();
+            }
         }
         if let Ok((mut mask_camera, mut lens, mut target)) = cameras.get_mut(parts.mask_camera) {
             let scale = camera.target_scaling_factor().unwrap_or(1.0);
@@ -515,7 +571,11 @@ fn sync_mask(
         );
         let stale = materials.get(&parts.material).is_some_and(|material| {
             let held = &material.outline;
-            held.colour != wanted.colour || held.width != wanted.width || held.fill != wanted.fill
+            held.colour != wanted.colour
+                || held.width != wanted.width
+                || held.fill != wanted.fill
+                || held.rings != wanted.rings
+                || held.steps != wanted.steps
         });
         if stale || resized {
             if let Some(mut material) = materials.get_mut(&parts.material) {
@@ -602,6 +662,55 @@ mod tests {
         app
     }
 
+    #[test]
+    fn full_outline_samples_preserve_the_original_kernel() {
+        assert_eq!(OutlineSamples::default(), OutlineSamples::Full);
+        assert_eq!(OutlineSamples::Full.count(), 49);
+        let full = uniform(&OutlineView::default(), None, 1.0);
+        assert_eq!((full.rings, full.steps), (3, 16));
+    }
+
+    #[test]
+    fn reduced_sampling_keeps_the_selected_composite_and_line_width() {
+        let (mut app, view) = selectable_outline();
+        app.world_mut()
+            .get_mut::<OutlineView>(view)
+            .unwrap()
+            .samples = OutlineSamples::Reduced;
+        app.world_mut()
+            .resource_mut::<Selections>()
+            .0
+            .insert("asset".into(), vec![Selection::of("part")]);
+        app.update();
+        let parts = app.world().get::<OutlineParts>(view).unwrap();
+        assert!(parts.selecting);
+        assert!(app
+            .world()
+            .get::<MeshMaterial3d<OutlineMaterial>>(parts.overlay)
+            .is_some());
+        let material = app
+            .world()
+            .resource::<Assets<OutlineMaterial>>()
+            .get(&parts.material)
+            .unwrap();
+        assert_eq!((material.outline.rings, material.outline.steps), (1, 8));
+        assert_eq!(OutlineSamples::Reduced.count(), 9);
+        assert_eq!(material.outline.width, OutlineView::default().width);
+        assert!(material.outline.colour.w > 0.0);
+        assert_eq!(
+            app.world().get::<Visibility>(parts.overlay),
+            Some(&Visibility::Inherited)
+        );
+
+        app.world_mut().resource_mut::<Selections>().0.clear();
+        app.update();
+        let parts = app.world().get::<OutlineParts>(view).unwrap();
+        assert!(app
+            .world()
+            .get::<MeshMaterial3d<OutlineMaterial>>(parts.overlay)
+            .is_none());
+    }
+
     /// An outlined view's quad is on its `aids` layer and its mask camera
     /// draws its `mask` layer, so neither reaches another view.
     #[test]
@@ -623,6 +732,151 @@ mod tests {
         assert_eq!(
             app.world().get::<RenderLayers>(mask_camera),
             Some(&RenderLayers::layer(given.mask)),
+        );
+    }
+
+    /// An empty view never presents a composite to the material queue, even
+    /// before its first mask synchronisation.
+    #[test]
+    fn an_empty_outline_starts_without_a_composite_draw() {
+        let mut app = outline_app();
+        let view = app
+            .world_mut()
+            .spawn((Camera3d::default(), OutlineView::default()))
+            .id();
+        app.update();
+        let parts = app.world().get::<OutlineParts>(view).unwrap();
+        assert!(app
+            .world()
+            .get::<MeshMaterial3d<OutlineMaterial>>(parts.overlay)
+            .is_none());
+        assert_eq!(
+            app.world().get::<Visibility>(parts.overlay),
+            Some(&Visibility::Hidden),
+        );
+        assert!(
+            !app.world()
+                .get::<Camera>(parts.mask_camera)
+                .unwrap()
+                .is_active
+        );
+    }
+
+    fn selectable_outline() -> (App, Entity) {
+        let mut app = outline_app();
+        app.init_resource::<Selections>()
+            .add_systems(Update, mark_selection.after(attach_outline))
+            .add_systems(PostUpdate, sync_mask);
+        let view = app
+            .world_mut()
+            .spawn((Camera3d::default(), OutlineView::default()))
+            .id();
+        let mesh = app.world_mut().spawn(Mesh3d::default()).id();
+        let mut bindings = SceneBindings {
+            indexed: true,
+            ..default()
+        };
+        bindings.elements.insert(
+            "part".into(),
+            ElementTargets {
+                node: mesh,
+                mesh: Some(mesh),
+                morph: None,
+            },
+        );
+        app.world_mut().spawn(EntityInstance {
+            id: "asset".into(),
+            asset_path: String::new(),
+            meta: AssetMeta::default(),
+            bindings,
+            camera: view,
+            draw_order: 0,
+            ready: true,
+        });
+        (app, view)
+    }
+
+    /// A selection enables both halves together and keeps the authored line
+    /// material: skipping the empty pass must not hide a selected outline.
+    #[test]
+    fn a_selection_enables_the_mask_and_composite_in_the_same_frame() {
+        let (mut app, view) = selectable_outline();
+        app.world_mut()
+            .resource_mut::<Selections>()
+            .0
+            .insert("asset".into(), vec![Selection::of("part")]);
+        app.update();
+        let parts = app.world().get::<OutlineParts>(view).unwrap();
+        assert!(parts.selecting);
+        assert!(
+            app.world()
+                .get::<Camera>(parts.mask_camera)
+                .unwrap()
+                .is_active
+        );
+        assert_eq!(
+            app.world().get::<Visibility>(parts.overlay),
+            Some(&Visibility::Inherited),
+        );
+        assert_eq!(
+            app.world()
+                .get::<MeshMaterial3d<OutlineMaterial>>(parts.overlay)
+                .map(|material| &material.0),
+            Some(&parts.material),
+        );
+        let material = app
+            .world()
+            .resource::<Assets<OutlineMaterial>>()
+            .get(&parts.material)
+            .unwrap();
+        assert!(material.outline.width > 0.0);
+        assert!(material.outline.colour.w > 0.0);
+    }
+
+    /// Clearing a selection removes the queueable material immediately,
+    /// while a subsequent selection can use the same outline again.
+    #[test]
+    fn clearing_a_selection_removes_its_composite_draw_and_reselecting_restores_it() {
+        let (mut app, view) = selectable_outline();
+        let choose = |app: &mut App, ids: &[&str]| {
+            app.world_mut()
+                .resource_mut::<Selections>()
+                .0
+                .insert("asset".into(), of(ids));
+            app.update();
+        };
+        choose(&mut app, &["part"]);
+        choose(&mut app, &[]);
+        let parts = app.world().get::<OutlineParts>(view).unwrap();
+        let material = parts.material.clone();
+        assert!(!parts.selecting);
+        assert!(
+            !app.world()
+                .get::<Camera>(parts.mask_camera)
+                .unwrap()
+                .is_active
+        );
+        assert_eq!(
+            app.world().get::<Visibility>(parts.overlay),
+            Some(&Visibility::Hidden),
+        );
+        assert!(app
+            .world()
+            .get::<MeshMaterial3d<OutlineMaterial>>(parts.overlay)
+            .is_none());
+        choose(&mut app, &["part"]);
+        let parts = app.world().get::<OutlineParts>(view).unwrap();
+        assert_eq!(
+            app.world()
+                .get::<MeshMaterial3d<OutlineMaterial>>(parts.overlay)
+                .map(|material| &material.0),
+            Some(&material),
+        );
+        assert!(
+            app.world()
+                .get::<Camera>(parts.mask_camera)
+                .unwrap()
+                .is_active
         );
     }
 
@@ -930,6 +1184,7 @@ mod tests {
             colour: Color::WHITE,
             width: 3.0,
             fill: 0.2,
+            samples: OutlineSamples::Full,
         };
         let red = Color::srgb(1.0, 0.0, 0.0);
         let shown = uniform(

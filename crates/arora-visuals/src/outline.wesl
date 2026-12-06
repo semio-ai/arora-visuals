@@ -14,15 +14,16 @@ struct Outline {
     width: f32,
     // How strongly the selection itself is filled, from not at all to solid.
     fill: f32,
-    _padding: vec2<f32>,
+    rings: u32,
+    steps: u32,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> outline: Outline;
 @group(constants::MATERIAL_BIND_GROUP) @binding(1) var mask: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(2) var mask_sampler: sampler;
 
-const RINGS: u32 = 3u;
-const STEPS: u32 = 16u;
+const FULL_RINGS: u32 = 3u;
+const FULL_STEPS: u32 = 16u;
 const TAU: f32 = 6.28318530718;
 
 // How much of the selection a sample finds. The mask draws the selection
@@ -52,12 +53,35 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     let texel = 1.0 / vec2<f32>(textureDimensions(mask));
     var reach = 0.0;
-    for (var ring = 1u; ring <= RINGS; ring++) {
-        let radius = outline.width * f32(ring) / f32(RINGS);
-        for (var step = 0u; step < STEPS; step++) {
-            let angle = TAU * f32(step) / f32(STEPS);
-            let offset = vec2(cos(angle), sin(angle)) * radius * texel;
-            reach = max(reach, coverage(uv + offset));
+    // The two standard kernels have fixed work. In particular, reduced
+    // sampling needs no per-fragment trigonometry or dynamic loop limits.
+    if outline.rings == 1u && outline.steps == 8u {
+        let radius = outline.width * texel;
+        reach = max(reach, coverage(uv + vec2(1.0, 0.0) * radius));
+        reach = max(reach, coverage(uv + vec2(0.70710678, 0.70710678) * radius));
+        reach = max(reach, coverage(uv + vec2(0.0, 1.0) * radius));
+        reach = max(reach, coverage(uv + vec2(-0.70710678, 0.70710678) * radius));
+        reach = max(reach, coverage(uv + vec2(-1.0, 0.0) * radius));
+        reach = max(reach, coverage(uv + vec2(-0.70710678, -0.70710678) * radius));
+        reach = max(reach, coverage(uv + vec2(0.0, -1.0) * radius));
+        reach = max(reach, coverage(uv + vec2(0.70710678, -0.70710678) * radius));
+    } else if outline.rings == FULL_RINGS && outline.steps == FULL_STEPS {
+        for (var ring = 1u; ring <= FULL_RINGS; ring++) {
+            let radius = outline.width * f32(ring) / f32(FULL_RINGS);
+            for (var step = 0u; step < FULL_STEPS; step++) {
+                let angle = TAU * f32(step) / f32(FULL_STEPS);
+                let offset = vec2(cos(angle), sin(angle)) * radius * texel;
+                reach = max(reach, coverage(uv + offset));
+            }
+        }
+    } else {
+        for (var ring = 1u; ring <= outline.rings; ring++) {
+            let radius = outline.width * f32(ring) / f32(outline.rings);
+            for (var step = 0u; step < outline.steps; step++) {
+                let angle = TAU * f32(step) / f32(outline.steps);
+                let offset = vec2(cos(angle), sin(angle)) * radius * texel;
+                reach = max(reach, coverage(uv + offset));
+            }
         }
     }
     if reach <= 0.0 {

@@ -18,14 +18,21 @@
 //! the eased rectangle stands this frame, for anything placed relative to it —
 //! the view gizmo's corner, say.
 //!
+//! **It culls what it draws.** A framed camera's frustum is measured from the
+//! window it draws, not the viewport's own centred view, so nothing it shows
+//! is culled.
+//!
 //! **It frames; it does not decide gestures.** What happens to a press over a
 //! covered part of the canvas is the host's, as it is in Studio, where the
 //! panels are DOM elements that take their own presses.
 //!
 //! Removing [`ActiveArea`] renders the whole view again.
 
+use bevy::camera::primitives::Frustum;
+use bevy::camera::visibility::VisibilitySystems;
 use bevy::camera::{CameraUpdateSystems, SubCameraView};
 use bevy::prelude::*;
+use bevy::shape::ViewFrustum;
 
 /// The part of a camera's viewport the user can see ([module docs](self)).
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
@@ -93,7 +100,52 @@ impl Plugin for ActiveAreaPlugin {
             (ease_areas, release_areas)
                 .in_set(FramingSystems)
                 .before(CameraUpdateSystems),
+        )
+        .add_systems(
+            PostUpdate,
+            frame_frusta
+                .after(CameraUpdateSystems)
+                .after(VisibilitySystems::UpdateFrusta)
+                .before(VisibilitySystems::CheckVisibility),
         );
+    }
+}
+
+/// A camera, what its frustum is measured from, and its frustum.
+type CameraFrustum<'a> = (
+    &'a Camera,
+    &'a GlobalTransform,
+    &'a Projection,
+    &'a mut Frustum,
+);
+/// A camera whose frustum may have moved since it was last measured.
+type CameraFrustumChanged = Or<(
+    Changed<Camera>,
+    Changed<GlobalTransform>,
+    Changed<Projection>,
+)>;
+
+/// Measures each framed camera's frustum from the projection it draws with.
+///
+/// Bevy measures a camera's frustum from its projection alone, leaving out
+/// its sub-view: a view the size of the whole viewport, centred on the
+/// camera's axis. A camera framed on an active area draws another window
+/// onto the scene — the area's view, which for a short, wide area reaches far
+/// wider, laid off-centre — so anything drawn outside that frustum is culled
+/// whole, and pops in and out as the camera turns rather than sliding out of
+/// frame. A camera with no sub-view is measured as Bevy measures it, so one
+/// whose area was removed is not left culling against the area's frustum.
+fn frame_frusta(mut cameras: Query<CameraFrustum, CameraFrustumChanged>) {
+    for (camera, transform, projection, mut frustum) in &mut cameras {
+        *frustum = match camera.sub_camera_view {
+            Some(_) => Frustum(ViewFrustum::from_clip_from_world_custom_far(
+                &(camera.clip_from_view() * transform.affine().inverse()),
+                &transform.translation(),
+                &transform.back(),
+                projection.far(),
+            )),
+            None => projection.compute_frustum(transform),
+        };
     }
 }
 
@@ -290,6 +342,82 @@ mod tests {
             frame(&mut world, nominal);
         }
         assert_eq!(frame(&mut world, nominal), beside, "and settles on it");
+    }
+
+    /// A camera framed on a short, wide area draws much wider than its
+    /// viewport's own frustum reaches: a box near the edge of what it draws is
+    /// in its frustum, one beyond that edge is not, and removing the area
+    /// measures the frustum as Bevy does again.
+    #[test]
+    fn a_framed_camera_culls_against_the_view_it_draws() {
+        use bevy::camera::primitives::Aabb;
+        use bevy::camera::{CameraProjection, ComputedCameraValues};
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::math::Affine3A;
+
+        let viewport = Vec2::new(1600.0, 900.0);
+        let sub = framing(Rect::new(210.0, 50.0, 1600.0, 330.0), viewport);
+        let mut perspective = PerspectiveProjection::default();
+        perspective.update(viewport.x, viewport.y);
+        let drawn = perspective.get_clip_from_view_for_sub(&sub);
+        let projection = Projection::Perspective(perspective);
+        let mut world = World::new();
+        let camera = world
+            .spawn((
+                Camera {
+                    sub_camera_view: Some(sub),
+                    computed: ComputedCameraValues {
+                        clip_from_view: drawn,
+                        ..default()
+                    },
+                    ..default()
+                },
+                GlobalTransform::default(),
+                projection.clone(),
+                Frustum::default(),
+            ))
+            .id();
+        // A small box ten metres out, where the camera draws a point of the
+        // canvas, in normalised device coordinates.
+        let near = PerspectiveProjection::default().near;
+        let at = |x: f32, y: f32| {
+            let point = drawn.inverse().project_point3(Vec3::new(x, y, near / 10.0));
+            Aabb::from_min_max(point - 0.05, point + 0.05)
+        };
+        let seen = |world: &World, aabb: &Aabb| {
+            world.get::<Frustum>(camera).unwrap().intersects_obb(
+                aabb,
+                &Affine3A::IDENTITY,
+                true,
+                false,
+            )
+        };
+        let edge = at(0.97, 0.97);
+        let beyond = at(1.1, 0.0);
+
+        let viewports = projection.compute_frustum(&GlobalTransform::default());
+        assert!(
+            !viewports.intersects_obb(&edge, &Affine3A::IDENTITY, true, false),
+            "the viewport's own frustum misses a box the camera draws"
+        );
+        world.run_system_once(frame_frusta).unwrap();
+        assert!(seen(&world, &edge), "a box the camera draws is kept");
+        assert!(
+            !seen(&world, &beyond),
+            "a box beyond what it draws is culled"
+        );
+
+        world.get_mut::<Camera>(camera).unwrap().sub_camera_view = None;
+        world.run_system_once(frame_frusta).unwrap();
+        assert_eq!(
+            world
+                .get::<Frustum>(camera)
+                .unwrap()
+                .half_spaces
+                .map(|h| h.normal_d()),
+            viewports.half_spaces.map(|h| h.normal_d()),
+            "without an area, the frustum is Bevy's own"
+        );
     }
 
     /// A target that changes every frame — a panel sliding in, its edge a
