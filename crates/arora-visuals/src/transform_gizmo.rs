@@ -189,8 +189,9 @@ pub struct TransformGizmo {
     /// a drag's reading is that angle's change. Those axes move as the angles
     /// do, so a host may write these every frame: the rings are laid out
     /// afresh from them each frame, never rebuilt. A drag in hand turns about
-    /// its ring's axis as the drag began. `None` turns each ring about its
-    /// axis.
+    /// its ring's axis as the drag began, and that ring and its guide are
+    /// drawn about it until the drag ends; the other rings follow these.
+    /// `None` turns each ring about its axis.
     pub ring_axes: Option<[Dir3; 3]>,
     /// Write each drag onto the target. Without it the gizmo only reports.
     pub apply: bool,
@@ -665,6 +666,14 @@ struct Built {
     colours: [Color; 3],
     ring_colours: Option<[Color; 3]>,
 }
+
+/// The axis the ring in hand turns about, in the world, as its drag took it
+/// ([`Drag::ring_axis`]), so the ring and its guide are drawn about the axis
+/// the drag turns about though the host moves the rings' axes meanwhile. Read
+/// only while that ring is being dragged, so one left from an earlier drag
+/// does nothing.
+#[derive(Component, Clone, Copy)]
+struct HeldRing(Vec3);
 
 /// A drag in progress.
 #[derive(Clone, Copy)]
@@ -1831,13 +1840,17 @@ fn drive(
                 return;
             };
             let gesture = drags.take_gesture();
+            let ring_axis = place.reach(GizmoHandle::Ring(handle.axis()));
+            if let GizmoHandle::Ring(_) = handle {
+                commands.entity(entity).insert(HeldRing(ring_axis));
+            }
             *held = Some(Held::Transform(Drag {
                 gizmo: entity,
                 handle,
                 gesture,
                 origin: place.origin,
                 axes: place.axes,
-                ring_axis: place.reach(GizmoHandle::Ring(handle.axis())),
+                ring_axis,
                 stretch_along: nearest_component(start_global.rotation(), axis),
                 grabbed,
                 plane,
@@ -2038,6 +2051,7 @@ fn place_parts(
             &mut GlobalTransform,
             &Children,
             Option<&mut Facing>,
+            Option<&HeldRing>,
         ),
         Without<Part>,
     >,
@@ -2055,7 +2069,7 @@ fn place_parts(
     mut handle_materials: ResMut<Assets<HandleMaterial>>,
 ) {
     let hot = pointer.dragging.or(pointer.hovered);
-    for (entity, gizmo, mut transform, mut global, children, facing) in &mut gizmos {
+    for (entity, gizmo, mut transform, mut global, children, facing, held_ring) in &mut gizmos {
         let Some(mut facing) = facing else {
             continue;
         };
@@ -2066,6 +2080,15 @@ fn place_parts(
         let Some(mut place) = placement(gizmo, facing.0, target, camera) else {
             continue;
         };
+        // The ring in hand is drawn, and guides, about the axis its drag
+        // turns about, not one the host has moved it to since.
+        if let (Some((dragged, GizmoHandle::Ring(index))), Some(HeldRing(axis))) =
+            (pointer.dragging, held_ring)
+        {
+            if dragged == entity {
+                place.rings[index] = *axis;
+            }
+        }
         // Sides change only between drags, so a handle in hand stays where
         // the pointer took it.
         let held = pointer.dragging.is_some_and(|(gizmo, _)| gizmo == entity);
@@ -3473,8 +3496,9 @@ mod tests {
     /// Rings given axes of their own are drawn about them, are found under
     /// the pointer on their own circles, turn the target about them when
     /// dragged, read the angle turned about them, and guide along them, while
-    /// the arrows keep the gizmo's axes. The axes here are square neither to
-    /// one another nor to the view.
+    /// the arrows keep the gizmo's axes. The ring in hand and its guide keep
+    /// the axis the drag began with, though the host moves it, until it is let
+    /// go. The axes here are square neither to one another nor to the view.
     #[test]
     fn rings_on_axes_of_their_own_are_drawn_taken_and_turned_about_them() {
         let tilted = Vec3::new(1.0, -1.0, 1.0).normalize();
@@ -3560,6 +3584,41 @@ mod tests {
         let guides: Vec<_> = guides.iter(app.world()).collect();
         assert_eq!(guides.len(), 1);
         assert!(guides[0].1.direction.abs_diff_eq(tilted, 1e-5));
+
+        // The host moves every ring's axis mid-drag. The ring in hand keeps
+        // the axis the drag turns about, and so does its guide; the others
+        // follow the host.
+        let moved = Vec3::new(-1.0, 1.0, 1.0).normalize();
+        let x_ring = parts_of(&mut app, entity, GizmoHandle::Ring(0))[0];
+        app.world_mut()
+            .get_mut::<TransformGizmo>(entity)
+            .unwrap()
+            .ring_axes = Some([
+            Dir3::new(leaning).unwrap(),
+            Dir3::new(moved).unwrap(),
+            Dir3::X,
+        ]);
+        app.update();
+        assert!(
+            drawn_about(&app, ring).abs_diff_eq(tilted, 1e-5),
+            "the ring in hand keeps its axis: {}",
+            drawn_about(&app, ring)
+        );
+        let mut guides = app.world_mut().query::<(&Guide, &AxisLine)>();
+        let guides: Vec<_> = guides.iter(app.world()).collect();
+        assert!(guides[0].1.direction.abs_diff_eq(tilted, 1e-5));
+        assert!(
+            drawn_about(&app, x_ring).abs_diff_eq(leaning, 1e-5),
+            "a ring not in hand follows the host"
+        );
+
+        // Let go, and the ring that was in hand takes the host's axis.
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.update();
+        app.update();
+        assert!(drawn_about(&app, ring).abs_diff_eq(moved, 1e-5));
     }
 
     /// The points a gizmo is boxed by go round each ring where it is drawn,
@@ -3572,8 +3631,13 @@ mod tests {
             ..TransformGizmo::new(Entity::PLACEHOLDER, Entity::PLACEHOLDER)
         };
         let camera = (&Camera::default(), &GlobalTransform::IDENTITY);
-        let points =
-            reach_points(&gizmo, &Facing(Vec3::ONE), &GlobalTransform::IDENTITY, camera).unwrap();
+        let points = reach_points(
+            &gizmo,
+            &Facing(Vec3::ONE),
+            &GlobalTransform::IDENTITY,
+            camera,
+        )
+        .unwrap();
         // After the centre and a tip along each axis come the rings'.
         let rings = &points[4..];
         assert_eq!(rings.len(), 3 * RING_SAMPLES);
