@@ -42,7 +42,9 @@ use serde::Serialize;
 use crate::instance::{EntityInstance, Superseded};
 use crate::joint_gizmo::{self, JointGizmo, JointMotion, Rest};
 use crate::pick::{ElementMeshes, MorphOffsets};
-use crate::transform_gizmo::{self, Facing, GizmoHandle, GizmoPart, GizmoPointer, TransformGizmo};
+use crate::transform_gizmo::{
+    self, Facing, GizmoHandle, GizmoPart, GizmoPointer, HeldRing, TransformGizmo,
+};
 pub use crate::transform_gizmo::{Reading, ReadingUnit};
 
 /// A box on screen, in logical pixels of the camera's target, with its
@@ -176,6 +178,7 @@ fn publish(
         Entity,
         &TransformGizmo,
         Option<&Facing>,
+        Option<&HeldRing>,
         &InheritedVisibility,
     )>,
     joint_gizmos: Query<(Entity, &JointGizmo, Option<&Rest>, &InheritedVisibility)>,
@@ -254,13 +257,18 @@ fn publish(
             .unwrap_or(GlobalTransform::IDENTITY)
     };
     // A hidden gizmo has nothing on screen to anchor to.
-    for (_, gizmo, facing, _) in transform_gizmos.iter().filter(|(.., shown)| shown.get()) {
+    let dragging = pointer.as_ref().and_then(|pointer| pointer.dragging);
+    for (entity, gizmo, facing, in_hand, _) in
+        transform_gizmos.iter().filter(|(.., shown)| shown.get())
+    {
         let (Ok(camera), Ok(target), Some(facing)) =
             (cameras.get(gizmo.camera), globals.get(gizmo.target), facing)
         else {
             continue;
         };
-        let Some(reach) = transform_gizmo::reach_points(gizmo, facing, target, camera) else {
+        // Boxed where it is drawn: the ring in hand about its drag's axis.
+        let held = transform_gizmo::held_ring(entity, dragging, in_hand);
+        let Some(reach) = transform_gizmo::reach_points(gizmo, facing, target, camera, held) else {
             continue;
         };
         if let Some(screen) = box_of_points(&reach, camera) {

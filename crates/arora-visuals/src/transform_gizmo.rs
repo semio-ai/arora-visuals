@@ -668,12 +668,27 @@ struct Built {
 }
 
 /// The axis the ring in hand turns about, in the world, as its drag took it
-/// ([`Drag::ring_axis`]), so the ring and its guide are drawn about the axis
-/// the drag turns about though the host moves the rings' axes meanwhile. Read
-/// only while that ring is being dragged, so one left from an earlier drag
-/// does nothing.
+/// ([`Drag::ring_axis`]), so the ring, its guide and the gizmo's overlay box
+/// follow the axis the drag turns about though the host moves the rings' axes
+/// meanwhile. Read only through [`held_ring`], while that ring is being
+/// dragged, so one left from an earlier drag does nothing.
 #[derive(Component, Clone, Copy)]
-struct HeldRing(Vec3);
+pub(crate) struct HeldRing(Vec3);
+
+/// Which ring of the gizmo `entity` is in hand and the axis its drag turns
+/// about, while one is: `dragging` is [`GizmoPointer::dragging`].
+pub(crate) fn held_ring(
+    entity: Entity,
+    dragging: Option<(Entity, GizmoHandle)>,
+    held: Option<&HeldRing>,
+) -> Option<(usize, Vec3)> {
+    match (dragging, held) {
+        (Some((dragged, GizmoHandle::Ring(index))), Some(HeldRing(axis))) if dragged == entity => {
+            Some((index, *axis))
+        }
+        _ => None,
+    }
+}
 
 /// A drag in progress.
 #[derive(Clone, Copy)]
@@ -1084,6 +1099,15 @@ impl Placement {
             GizmoHandle::Plane(_) | GizmoHandle::Joint => axis,
         }
     }
+
+    /// This placement with the ring in hand on the axis its drag turns about
+    /// ([`held_ring`]), rather than where the host has put it since.
+    fn holding(mut self, held: Option<(usize, Vec3)>) -> Self {
+        if let Some((index, axis)) = held {
+            self.rings[index] = axis;
+        }
+        self
+    }
 }
 
 fn placement(
@@ -1117,14 +1141,16 @@ fn placement(
 
 /// The points marking how far a gizmo's shown handles reach in the world:
 /// its centre, the tip of each axis's handles on the side they face, and
-/// each ring all the way round. What the overlay boxes a gizmo by.
+/// each ring all the way round, the ring in hand (`held`, from
+/// [`held_ring`]) where it is drawn. What the overlay boxes a gizmo by.
 pub(crate) fn reach_points(
     gizmo: &TransformGizmo,
     facing: &Facing,
     target: &GlobalTransform,
     camera: (&Camera, &GlobalTransform),
+    held: Option<(usize, Vec3)>,
 ) -> Option<Vec<Vec3>> {
-    let place = placement(gizmo, facing.0, target, camera)?;
+    let place = placement(gizmo, facing.0, target, camera)?.holding(held);
     let ring = if gizmo.shows(TransformMode::Rotate) {
         RING_RADIUS
     } else {
@@ -2069,7 +2095,7 @@ fn place_parts(
     mut handle_materials: ResMut<Assets<HandleMaterial>>,
 ) {
     let hot = pointer.dragging.or(pointer.hovered);
-    for (entity, gizmo, mut transform, mut global, children, facing, held_ring) in &mut gizmos {
+    for (entity, gizmo, mut transform, mut global, children, facing, in_hand) in &mut gizmos {
         let Some(mut facing) = facing else {
             continue;
         };
@@ -2077,18 +2103,14 @@ fn place_parts(
         else {
             continue;
         };
-        let Some(mut place) = placement(gizmo, facing.0, target, camera) else {
-            continue;
-        };
         // The ring in hand is drawn, and guides, about the axis its drag
         // turns about, not one the host has moved it to since.
-        if let (Some((dragged, GizmoHandle::Ring(index))), Some(HeldRing(axis))) =
-            (pointer.dragging, held_ring)
-        {
-            if dragged == entity {
-                place.rings[index] = *axis;
-            }
-        }
+        let held = held_ring(entity, pointer.dragging, in_hand);
+        let Some(mut place) =
+            placement(gizmo, facing.0, target, camera).map(|place| place.holding(held))
+        else {
+            continue;
+        };
         // Sides change only between drags, so a handle in hand stays where
         // the pointer took it.
         let held = pointer.dragging.is_some_and(|(gizmo, _)| gizmo == entity);
@@ -3636,6 +3658,7 @@ mod tests {
             &Facing(Vec3::ONE),
             &GlobalTransform::IDENTITY,
             camera,
+            None,
         )
         .unwrap();
         // After the centre and a tip along each axis come the rings'.
@@ -3645,6 +3668,47 @@ mod tests {
             rings.iter().all(|point| point.z.abs() < 1e-5),
             "every ring lies across Z"
         );
+
+        // The ring in hand is boxed about the axis its drag turns about,
+        // though the host's axes say otherwise; the others about theirs.
+        let points = reach_points(
+            &gizmo,
+            &Facing(Vec3::ONE),
+            &GlobalTransform::IDENTITY,
+            camera,
+            Some((0, Vec3::X)),
+        )
+        .unwrap();
+        let (held, others) = points[4..].split_at(RING_SAMPLES);
+        assert!(
+            held.iter().all(|point| point.x.abs() < 1e-5),
+            "the ring in hand lies across X"
+        );
+        assert!(held.iter().any(|point| point.z.abs() > 0.1));
+        assert!(others.iter().all(|point| point.z.abs() < 1e-5));
+    }
+
+    /// The ring in hand is the one the pointer is dragging on that gizmo,
+    /// with the axis its drag took: none for another gizmo's drag, for a
+    /// handle other than a ring, or with no drag at all, whatever axis an
+    /// earlier drag left behind.
+    #[test]
+    fn the_ring_in_hand_is_the_one_being_dragged() {
+        let gizmo = Entity::from_raw_u32(1).unwrap();
+        let other = Entity::from_raw_u32(2).unwrap();
+        let left = HeldRing(Vec3::Y);
+        let ring = Some((gizmo, GizmoHandle::Ring(2)));
+        assert_eq!(held_ring(gizmo, ring, Some(&left)), Some((2, Vec3::Y)));
+        assert_eq!(held_ring(gizmo, ring, None), None);
+        assert_eq!(
+            held_ring(gizmo, Some((other, GizmoHandle::Ring(2))), Some(&left)),
+            None
+        );
+        assert_eq!(
+            held_ring(gizmo, Some((gizmo, GizmoHandle::Arrow(2))), Some(&left)),
+            None
+        );
+        assert_eq!(held_ring(gizmo, None, Some(&left)), None);
     }
 
     /// A host writing the rings' axes every frame moves the rings it drew,
