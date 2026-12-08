@@ -44,6 +44,11 @@
 //! plane that handle moves in, so the handle stays under the pointer whatever
 //! the camera does.
 //!
+//! **A finger takes a handle as the left button does.** The pointer is the
+//! mouse, or on a touch screen a lone finger landing on the scene; a finger
+//! landing while another is down is the view's, for a turn or a pinch. A
+//! drag follows the pointer that took it until that pointer lets go.
+//!
 //! **A scale ball stands on a stem when the arrows are not showing.** With
 //! moving offered and shown, a ball sits beyond its arrow's head; without
 //! it, a ball would float apart from the centre it scales about, so a plain
@@ -73,7 +78,8 @@ use bevy::light::{NotShadowCaster, NotShadowReceiver};
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{Material, MaterialPipeline, MaterialPipelineKey, MaterialPlugin};
 use bevy::picking::events::PointerPress;
-use bevy::picking::pointer::PointerButton;
+use bevy::picking::pointer::{Location, PointerButton, PointerId};
+use bevy::platform::collections::HashSet;
 use bevy::prelude::*;
 use bevy::render::render_resource::{
     AsBindGroup, CompareFunction, RenderPipelineDescriptor, ShaderType,
@@ -82,6 +88,7 @@ use bevy::render::render_resource::{
 use bevy::shader::ShaderRef;
 
 use crate::axis_line::{AxisLine, AxisLinePlugin, AxisLineSystems, LineStyle};
+use crate::fingers::Fingers;
 use crate::joint_gizmo::{
     distance as joint_distance, dragged, reach as joint_reach, take, value_of, JointDrag,
     JointGizmo, JointHeld, JointReach, Rest,
@@ -202,6 +209,19 @@ pub struct TransformGizmo {
     /// the same way while they coincide.
     /// `None` turns each ring about its axis.
     pub ring_axes: Option<[Dir3; 3]>,
+    /// The frame the arrows, squares and balls stand in, where it is not the
+    /// gizmo's [`space`](Self::space): a turn in the world, whose X, Y and Z
+    /// are what the gizmo calls by those names ([`axes`](Self::axes)). The
+    /// rings keep to `space` and [`ring_axes`](Self::ring_axes), and the
+    /// offset's rotation does not turn it.
+    ///
+    /// A host editing a value held in a frame of its own — a goal kept in a
+    /// robot's base frame, say — gives that frame's turn, so each arrow moves
+    /// the value along one of its own axes and a drag's reading is that
+    /// axis's change. The frame may move as the host's does, so a host may
+    /// write this every frame; a drag in hand keeps the axes it began with.
+    /// `None` stands them in `space`.
+    pub axes_frame: Option<Quat>,
     /// Write each drag onto the target. Without it the gizmo only reports.
     pub apply: bool,
     /// While a handle is held, show the dashed line along each axis it
@@ -213,11 +233,17 @@ pub struct TransformGizmo {
     /// string the host chooses — the blackboard key the gizmo writes through,
     /// say — since this crate reads nothing into it.
     pub key: String,
-    /// Handles drawn as the one under the pointer is, whatever the pointer
-    /// does: a host pointing at this gizmo from elsewhere, such as the row
-    /// for it in a list beside the view. It takes nothing from the pointer,
-    /// so hovering and dragging work as ever.
-    pub highlight: Vec<GizmoHandle>,
+    /// Handles drawn toward the look of the one under the pointer, whatever
+    /// the pointer does, each by a strength from 0 to 1: a host pointing at
+    /// this gizmo from elsewhere, such as the row for it in a list beside the
+    /// view, or showing which handles a choice concerns more and less. At 1
+    /// a handle is drawn exactly as the one under the pointer is; below 1 its
+    /// colour and opacity go that share of the way toward that look, and it
+    /// keeps its resting shape. A handle listed more than once takes its
+    /// strongest ([`highlighted`](Self::highlighted)). It takes nothing from
+    /// the pointer, so hovering and dragging work as ever, and the handle
+    /// the pointer has is drawn in hand whatever its strength here.
+    pub highlight: Vec<(GizmoHandle, f32)>,
     /// How opaque the whole gizmo draws, from 0 to 1, over each handle's own
     /// look and its colour's alpha, its drag guides included. A host fades a
     /// control with it. It is how the gizmo looks only: a faded gizmo, even
@@ -236,6 +262,16 @@ pub struct TransformGizmo {
 }
 
 impl TransformGizmo {
+    /// How strongly the host highlights `handle`, from 0 to 1: the strongest
+    /// [`highlight`](Self::highlight) lists for it, 0 if none does.
+    pub fn highlighted(&self, handle: GizmoHandle) -> f32 {
+        self.highlight
+            .iter()
+            .filter(|(listed, _)| *listed == handle)
+            .map(|(_, strength)| strength.clamp(0.0, 1.0))
+            .fold(0.0, f32::max)
+    }
+
     /// The colour `handle` is drawn in: a ring's own where the gizmo gives
     /// rings colours of their own, otherwise its axis's.
     pub fn handle_colour(&self, handle: GizmoHandle) -> Color {
@@ -263,6 +299,7 @@ impl TransformGizmo {
             colours: AXIS_COLOURS,
             ring_colours: None,
             ring_axes: None,
+            axes_frame: None,
             apply: true,
             guides: true,
             key: String::new(),
@@ -503,10 +540,11 @@ impl GizmoPointer {
         self.hovered.is_some() || self.owns_button()
     }
 
-    /// Whether the left button now down is a gizmo's: it took a handle, and
-    /// the drag is in hand or was ended by its gizmo going inert, being
-    /// hidden or being taken away. Until it comes up, its release is not a
-    /// click and no gesture of the view's starts from it.
+    /// Whether the press now down — the left button, or a finger — is a
+    /// gizmo's: it took a handle, and the drag is in hand or was ended by its
+    /// gizmo going inert, being hidden or being taken away. Until it lets go,
+    /// its release is not a click and no gesture of the view's starts from
+    /// it.
     pub fn owns_button(&self) -> bool {
         self.dragging.is_some() || self.ended.is_some()
     }
@@ -634,8 +672,9 @@ impl Part {
             stem: false,
             meshes: Default::default(),
             materials: Default::default(),
-            alphas: [1.0; 2],
+            colours: [Vec4::ONE; 2],
             faded: 1.0,
+            strength: 0.0,
             hot: false,
         }
     }
@@ -653,12 +692,15 @@ pub(crate) struct Part {
     stem: bool,
     meshes: [Handle<Mesh>; 2],
     materials: [Handle<HandleMaterial>; 2],
-    /// Each look's alpha before the gizmo's opacity: its handle's own, times
-    /// its colour's.
-    alphas: [f32; 2],
+    /// Each look's colour, linear, with its alpha before the gizmo's
+    /// opacity: its handle's own, times its colour's.
+    colours: [Vec4; 2],
     /// The gizmo opacity its materials were last given.
     faded: f32,
-    /// Which look it shows now.
+    /// The strength its resting look was last drawn toward the in-hand one
+    /// by ([`highlight_strength`]).
+    strength: f32,
+    /// Which look's shape it shows now.
     hot: bool,
 }
 
@@ -870,15 +912,28 @@ pub(crate) fn keeps_press(
     pointer.owns_button() || hosts_press(button, pointer, under).is_some()
 }
 
-/// Whether a part looks as the one in hand does: its handle is the one the
-/// pointer has, or one the host highlights.
-fn looks_hot(
+/// How far a handle is drawn toward the in-hand look, from 0 to 1: all the
+/// way if it is the one the pointer has, otherwise as far as the host
+/// highlights it.
+fn highlight_strength(
     hot: Option<(Entity, GizmoHandle)>,
     entity: Entity,
     gizmo: &TransformGizmo,
     handle: GizmoHandle,
-) -> bool {
-    hot == Some((entity, handle)) || gizmo.highlight.contains(&handle)
+) -> f32 {
+    if hot == Some((entity, handle)) {
+        1.0
+    } else {
+        gizmo.highlighted(handle)
+    }
+}
+
+/// The colour a look's material draws in: `colours` from rest to in hand,
+/// `strength` of the way from the first to the second, its alpha faded by the
+/// gizmo's `opacity`.
+fn drawn_colour(colours: [Vec4; 2], strength: f32, opacity: f32) -> Vec4 {
+    let colour = colours[0].lerp(colours[1], strength);
+    colour.with_w(colour.w * opacity)
 }
 
 /// Reports a press that is the host's ([`hosts_press`]) as a [`GizmoPress`].
@@ -909,12 +964,12 @@ fn report_other_press(
 /// and materials, and whether it is a scale ball's stem.
 type Piece = (GizmoHandle, Vec3, [Handle<Mesh>; 2], Look, bool);
 
-/// A piece's two looks: its materials, and the alpha each has before the
-/// gizmo's opacity.
+/// A piece's two looks: its materials, and the colour each has, linear,
+/// with its alpha before the gizmo's opacity.
 #[derive(Clone)]
 struct Look {
     materials: [Handle<HandleMaterial>; 2],
-    alphas: [f32; 2],
+    colours: [Vec4; 2],
 }
 
 /// Builds the parts of each gizmo that is new or whose look has changed.
@@ -942,22 +997,23 @@ fn build_parts(
         commands.entity(entity).insert((wanted, Facing(Vec3::ONE)));
 
         let mut material = |colour: Color, opacity: [f32; 2]| {
-            let alphas = opacity.map(|alpha| alpha * colour.alpha());
+            let colours = [0, 1].map(|hot| {
+                let base = if hot == 1 {
+                    colour.mix(&Color::WHITE, LIGHTEN)
+                } else {
+                    colour
+                };
+                LinearRgba::from(base.with_alpha(opacity[hot] * colour.alpha())).to_vec4()
+            });
             Look {
-                materials: [0, 1].map(|hot| {
-                    let base = if hot == 1 {
-                        colour.mix(&Color::WHITE, LIGHTEN)
-                    } else {
-                        colour
-                    };
+                materials: colours.map(|colour| {
                     materials.add(HandleMaterial {
                         handle: HandleUniform {
-                            colour: LinearRgba::from(base.with_alpha(alphas[hot] * gizmo.opacity))
-                                .to_vec4(),
+                            colour: drawn_colour([colour; 2], 0.0, gizmo.opacity),
                         },
                     })
                 }),
-                alphas,
+                colours,
             }
         };
         let mut pieces: Vec<Piece> = Vec::new();
@@ -1051,8 +1107,9 @@ fn build_parts(
                         stem,
                         meshes: meshes.clone(),
                         materials: materials.clone(),
-                        alphas: look.alphas,
+                        colours: look.colours,
                         faded: gizmo_opacity,
+                        strength: 0.0,
                         hot: false,
                     },
                     GizmoPart,
@@ -1127,17 +1184,21 @@ fn placement(
 ) -> Option<Placement> {
     let (_, turned, position) = target.to_scale_rotation_translation();
     let labels = gizmo.labels();
-    let axes = match gizmo.space {
+    let spaced = match gizmo.space {
         GizmoSpace::World => gizmo.offset.rotation * labels,
         GizmoSpace::Local => turned * gizmo.offset.rotation * labels,
+    };
+    let axes = match gizmo.axes_frame {
+        Some(frame) => frame * labels,
+        None => spaced,
     };
     // In the target's own frame, but not its scale: an offset is a distance
     // in the world, not a share of the target's size.
     let origin = position + turned * gizmo.offset.translation;
     let unit = unit_size(gizmo.size, camera, origin)?;
     let rings = std::array::from_fn(|index| match gizmo.ring_axes {
-        Some(rings) => axes * rings[index].as_vec3(),
-        None => axes * axis_vector(index),
+        Some(rings) => spaced * rings[index].as_vec3(),
+        None => spaced * axis_vector(index),
     });
     Some(Placement {
         origin,
@@ -1592,9 +1653,121 @@ pub(crate) fn current_global(
     }
 }
 
+/// The pointer the gizmos follow this frame, and what it is doing
+/// ([`Pointers::aim`]).
+struct Aim {
+    /// Which pointer it is: the mouse, or a finger.
+    pointer: PointerId,
+    /// The window it is in and where in that window, in logical pixels; none
+    /// for a mouse outside every window, or a finger lifted.
+    at: Option<(bevy::camera::NormalizedRenderTarget, Vec2)>,
+    /// Whether its press is down: the left button, or the finger.
+    down: bool,
+    /// Whether that press began this frame.
+    just_down: bool,
+    /// Whether a press is down for something other than the gizmos — another
+    /// button, a finger that landed before this frame, a second finger — so a
+    /// handle passing under the pointer is neither hovered nor taken.
+    busy: bool,
+}
+
+/// The mouse and the fingers, as the gizmos follow them ([`Pointers::aim`]).
+#[derive(bevy::ecs::system::SystemParam)]
+struct Pointers<'w, 's> {
+    windows: Query<'w, 's, (Entity, &'static Window)>,
+    primary: Query<'w, 's, Entity, With<bevy::window::PrimaryWindow>>,
+    buttons: Res<'w, ButtonInput<MouseButton>>,
+    fingers: Fingers<'w, 's>,
+    /// The pointer whose press a gizmo owns ([`GizmoPointer::owns_button`]).
+    owner: Local<'s, Option<PointerId>>,
+    /// The fingers that were down last frame, so a finger seen for the first
+    /// time is told from one already down.
+    before: Local<'s, HashSet<PointerId>>,
+}
+
+impl Pointers<'_, '_> {
+    /// The window "the primary window" means.
+    fn primary(&self) -> Option<Entity> {
+        self.primary.iter().next()
+    }
+
+    /// The pointer the gizmos follow this frame, given whether a gizmo still
+    /// owns a press.
+    ///
+    /// The pointer whose press a gizmo owns is followed until that press lets
+    /// go, the mouse's left button or a finger alike, so a drag is never
+    /// handed from one to the other. Otherwise the mouse is followed while
+    /// any of its buttons is down, and a finger while one is: a lone finger
+    /// that lands this frame presses as the left button does, and any other
+    /// finger down is a press for something else — the view's turn, or a
+    /// pinch. With neither down, the mouse is followed, for what it hovers.
+    fn aim(&mut self, owns_button: bool) -> Aim {
+        if !owns_button {
+            *self.owner = None;
+        }
+        let down: Vec<(PointerId, Location)> = self
+            .fingers
+            .all_down()
+            .map(|(id, at)| (id, at.clone()))
+            .collect();
+        let landed = down
+            .iter()
+            .filter(|(id, _)| !self.before.contains(id))
+            .count();
+        *self.before = down.iter().map(|(id, _)| *id).collect();
+        let buttons = &self.buttons;
+        let primary = self.primary();
+        let mouse = || {
+            let at = self.windows.iter().find_map(|(entity, window)| {
+                let cursor = window.cursor_position()?;
+                let window = bevy::window::WindowRef::Entity(entity).normalize(primary)?;
+                Some((bevy::camera::NormalizedRenderTarget::Window(window), cursor))
+            });
+            Aim {
+                pointer: PointerId::Mouse,
+                at,
+                down: buttons.pressed(MouseButton::Left),
+                just_down: buttons.just_pressed(MouseButton::Left),
+                busy: buttons.get_pressed().next().is_some()
+                    && !buttons.just_pressed(MouseButton::Left),
+            }
+        };
+        let finger = |(id, at): &(PointerId, Location), just_down: bool| Aim {
+            pointer: *id,
+            at: Some((at.target.clone(), at.position)),
+            down: true,
+            just_down,
+            busy: !just_down,
+        };
+        match *self.owner {
+            Some(owner) if owner.is_touch() => match down.iter().find(|(id, _)| *id == owner) {
+                Some(held) => Aim {
+                    busy: false,
+                    ..finger(held, false)
+                },
+                None => Aim {
+                    pointer: owner,
+                    at: None,
+                    down: false,
+                    just_down: false,
+                    busy: false,
+                },
+            },
+            Some(_) => mouse(),
+            None if buttons.get_pressed().next().is_some() => mouse(),
+            None => match down.as_slice() {
+                [] => mouse(),
+                [lone] => finger(lone, landed == 1),
+                [first, ..] => finger(first, false),
+            },
+        }
+    }
+}
+
 /// Finds the handle under the pointer, and takes, drags and lets go of
-/// handles with the left button — for transform and joint gizmos alike, so
-/// whichever handle of either is nearest the pointer is the one taken.
+/// handles with the left button or a finger ([`Pointers::aim`]) — for
+/// transform and joint gizmos alike, so whichever handle of either is nearest
+/// the pointer is the one taken.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn drive(
     mut commands: Commands,
@@ -1609,10 +1782,8 @@ fn drive(
     globals: Query<&GlobalTransform>,
     mut locals: Query<&mut Transform>,
     parents: Query<&ChildOf>,
-    windows: Query<(Entity, &Window)>,
     targets: Query<&bevy::camera::RenderTarget>,
-    primary: Query<Entity, With<bevy::window::PrimaryWindow>>,
-    buttons: Res<ButtonInput<MouseButton>>,
+    mut pointers: Pointers,
     mut pointer: ResMut<GizmoPointer>,
     mut drags: ResMut<GizmoDrags>,
     mut pressed_scene: ResMut<PressedScene>,
@@ -1621,17 +1792,13 @@ fn drive(
 ) {
     // Taken every frame, so a press noted and not acted on cannot linger.
     let on_scene = std::mem::take(&mut pressed_scene.0);
-    let (window, cursor) = windows
-        .iter()
-        .find_map(|(entity, window)| window.cursor_position().map(|cursor| (entity, cursor)))
-        .unzip();
-    // Only a gizmo seen in the window the cursor is in can be under it: one
+    let primary = pointers.primary();
+    let aim = pointers.aim(pointer.owns_button());
+    let cursor = aim.at.as_ref().map(|(_, at)| *at);
+    // Only a gizmo seen in the window the pointer is in can be under it: one
     // seen through a camera drawing into an image — a screen's texture — is
     // nowhere on that window, whatever its handles project to.
-    let primary = primary.iter().next();
-    let in_window = window
-        .and_then(|window| bevy::window::WindowRef::Entity(window).normalize(primary))
-        .map(bevy::camera::NormalizedRenderTarget::Window);
+    let in_window = aim.at.as_ref().map(|(window, _)| window.clone());
     let seen = |camera: Entity| {
         in_window
             .as_ref()
@@ -1650,7 +1817,7 @@ fn drive(
             .copied()
             .unwrap_or(GlobalTransform::IDENTITY)
     };
-    let button_up = !buttons.pressed(MouseButton::Left);
+    let button_up = !aim.down;
     if button_up {
         pointer.ended = None;
     }
@@ -1837,12 +2004,12 @@ fn drive(
     // At a stationary press, keep the handle the host displayed as hovered,
     // if the fresh hit search still finds it reachable. Moving the pointer
     // always arbitrates anew, including moves between two frames.
-    let preferred = (buttons.just_pressed(MouseButton::Left) && hover_position.0 == cursor)
+    let preferred = (aim.just_down && hover_position.0 == cursor)
         .then_some(pointer.hovered)
         .flatten();
     hover_position.0 = cursor;
     pointer.hovered = None;
-    if buttons.get_pressed().next().is_some() && !buttons.just_pressed(MouseButton::Left) {
+    if aim.busy {
         return;
     }
     let Some(cursor) = cursor else {
@@ -1862,9 +2029,10 @@ fn drive(
     let hovered = candidate.grip();
     pointer.hovered = Some(hovered);
 
-    if !buttons.just_pressed(MouseButton::Left) || !on_scene {
+    if !aim.just_down || !on_scene {
         return;
     }
+    *pointers.owner = Some(aim.pointer);
     match candidate {
         Candidate::Transform(entity, handle, place, ray) => {
             let Ok((_, gizmo, ..)) = gizmos.get(entity) else {
@@ -2188,15 +2356,21 @@ fn place_parts(
             } else {
                 Visibility::Hidden
             });
-            if part.faded != gizmo.opacity {
+            // A handle at full strength takes the in-hand look whole, its
+            // shape included; below it, the resting look's colour goes that
+            // share of the way toward the in-hand one.
+            let strength = highlight_strength(hot, entity, gizmo, part.handle);
+            if part.faded != gizmo.opacity || part.strength != strength {
                 part.faded = gizmo.opacity;
-                for (material, alpha) in part.materials.iter().zip(part.alphas) {
+                part.strength = strength;
+                for (look, material) in part.materials.iter().enumerate() {
+                    let toward = if look == 0 { strength } else { 1.0 };
                     if let Some(mut material) = handle_materials.get_mut(material) {
-                        material.handle.colour.w = alpha * gizmo.opacity;
+                        material.handle.colour = drawn_colour(part.colours, toward, gizmo.opacity);
                     }
                 }
             }
-            let is_hot = looks_hot(hot, entity, gizmo, part.handle);
+            let is_hot = strength >= 1.0;
             if part.hot != is_hot {
                 part.hot = is_hot;
                 let look = usize::from(is_hot);
@@ -2823,6 +2997,139 @@ mod tests {
         );
     }
 
+    /// A finger takes a handle, drags it and lets it go as the left button
+    /// does, though it moves no button and no cursor: it is followed through
+    /// the pointer `bevy_picking` keeps for it. A second finger landing
+    /// mid-drag neither ends nor takes over the drag. A finger that lands
+    /// while another is already down — turning the view — takes nothing.
+    #[test]
+    fn a_finger_takes_drags_and_lets_go_of_a_handle() {
+        use bevy::picking::pointer::{PointerAction, PointerInput, PointerLocation, PointerMap};
+
+        let (mut app, window, gizmo) = driving(|world, target, camera| {
+            let mut gizmo = TransformGizmo::new(target, camera);
+            gizmo.only = Some(TransformMode::Translate);
+            transform_gizmo_entity(world, gizmo)
+        });
+        app.init_resource::<PointerMap>()
+            .add_message::<PointerInput>()
+            .add_systems(PreUpdate, PointerInput::receive);
+        let point_at = |app: &mut App, at: Option<Vec2>| {
+            let mut cursor = app.world_mut().get_mut::<Window>(window).unwrap();
+            cursor.set_cursor_position(at);
+            app.update();
+        };
+        let spot = (0..200)
+            .map(|x| Vec2::new(200.0 + x as f32, 200.0))
+            .find(|&at| {
+                point_at(&mut app, Some(at));
+                app.world().resource::<GizmoPointer>().hovered.is_some()
+            })
+            .expect("a handle on the row through the target");
+        // A touch screen has no cursor.
+        point_at(&mut app, None);
+        assert_eq!(app.world().resource::<GizmoPointer>().hovered, None);
+
+        let location = |at: Vec2| Location {
+            target: bevy::camera::NormalizedRenderTarget::Window(
+                bevy::window::WindowRef::Entity(window)
+                    .normalize(None)
+                    .unwrap(),
+            ),
+            position: at,
+        };
+        let act = |app: &mut App, finger: u64, at: Vec2, action: PointerAction| {
+            app.world_mut().write_message(PointerInput::new(
+                PointerId::Touch(finger),
+                location(at),
+                action,
+            ));
+        };
+        let land = |app: &mut App, finger: u64, at: Vec2| {
+            app.world_mut()
+                .spawn((PointerId::Touch(finger), PointerLocation::new(location(at))));
+            act(
+                app,
+                finger,
+                at,
+                PointerAction::Press(PointerButton::Primary),
+            );
+            // As the press reaching the window notes it.
+            app.world_mut().resource_mut::<PressedScene>().0 = true;
+            app.update();
+        };
+        let slide = |app: &mut App, finger: u64, at: Vec2| {
+            act(app, finger, at, PointerAction::Move { delta: Vec2::ZERO });
+            app.update();
+        };
+        let lift = |app: &mut App, finger: u64, at: Vec2| {
+            act(
+                app,
+                finger,
+                at,
+                PointerAction::Release(PointerButton::Primary),
+            );
+            app.update();
+        };
+        let dragging = |app: &App| app.world().resource::<GizmoPointer>().dragging;
+        let phases = |app: &App| app.world().resource::<Phases>().0.clone();
+        let target = app.world().get::<TransformGizmo>(gizmo).unwrap().target;
+        let at_target = |app: &App| app.world().get::<Transform>(target).unwrap().translation;
+
+        land(&mut app, 1, spot);
+        assert_eq!(dragging(&app).map(|(entity, _)| entity), Some(gizmo));
+        assert_eq!(phases(&app), [DragPhase::Start]);
+        slide(&mut app, 1, spot + Vec2::new(12.0, -8.0));
+        assert_eq!(phases(&app), [DragPhase::Start, DragPhase::Move]);
+        let moved = at_target(&app);
+        assert_ne!(moved, Vec3::ZERO, "the finger carried the target");
+
+        land(&mut app, 2, spot - Vec2::new(60.0, 0.0));
+        slide(&mut app, 2, spot - Vec2::new(90.0, 0.0));
+        assert_eq!(dragging(&app).map(|(entity, _)| entity), Some(gizmo));
+        assert_eq!(
+            at_target(&app),
+            moved,
+            "a second finger neither moves nor ends the drag"
+        );
+        lift(&mut app, 2, spot - Vec2::new(90.0, 0.0));
+        assert!(dragging(&app).is_some(), "nor does its lifting");
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        slide(&mut app, 1, spot + Vec2::new(12.0, -8.0));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release_all();
+        assert!(
+            dragging(&app).is_some(),
+            "nor does a mouse button: the drag is the finger's"
+        );
+
+        lift(&mut app, 1, spot + Vec2::new(12.0, -8.0));
+        assert_eq!(dragging(&app), None);
+        assert_eq!(
+            phases(&app),
+            [DragPhase::Start, DragPhase::Move, DragPhase::End]
+        );
+        assert!(!app.world().resource::<GizmoPointer>().owns_button());
+
+        land(&mut app, 3, Vec2::new(20.0, 20.0));
+        slide(&mut app, 3, spot);
+        assert_eq!(
+            app.world().resource::<GizmoPointer>().hovered,
+            None,
+            "a finger already down, turning the view, passes over a handle"
+        );
+        land(&mut app, 4, spot);
+        assert_eq!(
+            dragging(&app),
+            None,
+            "a finger landing beside one already down takes nothing"
+        );
+        assert_eq!(phases(&app).len(), 3);
+    }
+
     #[test]
     fn a_transform_gizmo_taken_away_mid_drag_keeps_the_release() {
         taken_away_mid_drag(
@@ -3213,28 +3520,105 @@ mod tests {
         assert!(!draws_to(Some(&image), Some(primary), &window(primary)));
     }
 
-    /// A highlighted handle looks hot without the pointer; the others, and
-    /// another gizmo's, look as the pointer leaves them.
+    /// A highlighted handle is drawn as strongly as it is highlighted without
+    /// the pointer, its strongest listing winning and a strength past 1 or
+    /// below 0 held to them; the others, and another gizmo's, look as the
+    /// pointer leaves them. The handle the pointer has is in hand whatever
+    /// its highlight.
     #[test]
-    fn a_highlighted_handle_looks_hot() {
+    fn a_highlighted_handle_is_drawn_as_strongly_as_it_is_highlighted() {
         let [one, other] = [1, 2].map(|i| Entity::from_raw_u32(i).unwrap());
         let mut gizmo = TransformGizmo::new(one, one);
-        assert!(!looks_hot(None, one, &gizmo, GizmoHandle::Ring(1)));
-        gizmo.highlight = vec![GizmoHandle::Ring(1)];
-        assert!(looks_hot(None, one, &gizmo, GizmoHandle::Ring(1)));
-        assert!(!looks_hot(None, one, &gizmo, GizmoHandle::Arrow(1)));
-        assert!(looks_hot(
-            Some((one, GizmoHandle::Arrow(1))),
-            one,
-            &gizmo,
-            GizmoHandle::Arrow(1)
-        ));
-        assert!(!looks_hot(
-            Some((other, GizmoHandle::Arrow(1))),
-            one,
-            &TransformGizmo::new(one, one),
-            GizmoHandle::Arrow(1)
-        ));
+        let strength =
+            |hot, gizmo: &TransformGizmo, handle| highlight_strength(hot, one, gizmo, handle);
+        assert_eq!(strength(None, &gizmo, GizmoHandle::Ring(1)), 0.0);
+        gizmo.highlight = vec![
+            (GizmoHandle::Ring(1), 0.5),
+            (GizmoHandle::Ring(1), 0.25),
+            (GizmoHandle::Ball(0), 3.0),
+            (GizmoHandle::Plane(2), -1.0),
+        ];
+        assert_eq!(strength(None, &gizmo, GizmoHandle::Ring(1)), 0.5);
+        assert_eq!(strength(None, &gizmo, GizmoHandle::Ball(0)), 1.0);
+        assert_eq!(strength(None, &gizmo, GizmoHandle::Plane(2)), 0.0);
+        assert_eq!(strength(None, &gizmo, GizmoHandle::Arrow(1)), 0.0);
+        assert_eq!(
+            strength(
+                Some((one, GizmoHandle::Ring(1))),
+                &gizmo,
+                GizmoHandle::Ring(1)
+            ),
+            1.0
+        );
+        assert_eq!(
+            strength(
+                Some((other, GizmoHandle::Arrow(1))),
+                &TransformGizmo::new(one, one),
+                GizmoHandle::Arrow(1)
+            ),
+            0.0
+        );
+    }
+
+    /// A look's colour goes the strength's share of the way from rest to in
+    /// hand, and the gizmo's opacity fades only its alpha.
+    #[test]
+    fn a_partial_highlight_draws_part_way_to_the_in_hand_look() {
+        let colours = [Vec4::new(1.0, 0.0, 0.0, 0.5), Vec4::new(1.0, 1.0, 1.0, 1.0)];
+        assert_eq!(drawn_colour(colours, 0.0, 1.0), colours[0]);
+        assert_eq!(drawn_colour(colours, 1.0, 1.0), colours[1]);
+        assert_eq!(
+            drawn_colour(colours, 0.5, 0.5),
+            Vec4::new(1.0, 0.5, 0.5, 0.375)
+        );
+    }
+
+    /// A handle drawn at part strength keeps its resting shape with its
+    /// colour part way to the in-hand look; at full strength it takes the
+    /// in-hand shape and colour; and back at none, its resting colour.
+    #[test]
+    fn a_partly_highlighted_handle_keeps_its_shape_and_shifts_its_colour() {
+        let mut gizmo = TransformGizmo::new(Entity::PLACEHOLDER, Entity::PLACEHOLDER);
+        gizmo.only = Some(TransformMode::Translate);
+        let (mut app, _, gizmo) = drawing(gizmo);
+        let arrow = |app: &mut App| {
+            let world = app.world_mut();
+            let mut parts = world.query::<(&Part, &Mesh3d, &MeshMaterial3d<HandleMaterial>)>();
+            let (part, mesh, material) = parts
+                .iter(world)
+                .find(|(part, ..)| part.handle == GizmoHandle::Arrow(0))
+                .unwrap();
+            let shape = usize::from(mesh.0 == part.meshes[1]);
+            let colour = world
+                .resource::<Assets<HandleMaterial>>()
+                .get(&material.0)
+                .unwrap()
+                .handle
+                .colour;
+            (shape, colour, part.colours)
+        };
+        let highlight = |app: &mut App, strength: f32| {
+            app.world_mut()
+                .get_mut::<TransformGizmo>(gizmo)
+                .unwrap()
+                .highlight = vec![(GizmoHandle::Arrow(0), strength)];
+            app.update();
+        };
+        let (shape, colour, colours) = arrow(&mut app);
+        assert_eq!((shape, colour), (0, colours[0]));
+        highlight(&mut app, 0.5);
+        let (shape, colour, colours) = arrow(&mut app);
+        assert_eq!(shape, 0, "at part strength, the resting shape");
+        assert!(
+            colour.abs_diff_eq(colours[0].lerp(colours[1], 0.5), 1e-6),
+            "{colour} {colours:?}"
+        );
+        highlight(&mut app, 1.0);
+        let (shape, colour, colours) = arrow(&mut app);
+        assert_eq!((shape, colour), (1, colours[1]), "at full, in hand");
+        highlight(&mut app, 0.0);
+        let (shape, colour, colours) = arrow(&mut app);
+        assert_eq!((shape, colour), (0, colours[0]), "and back");
     }
 
     /// A handle reads back from the JSON it is written as, so a host can name
@@ -3297,6 +3681,102 @@ mod tests {
                 Moved::Stretch(Vec3::new(1.5, 1.0, 1.0))
             ),
             vec![(Some(0), 1.5, ReadingUnit::Factor)]
+        );
+    }
+
+    /// Arrows, squares and balls stand in the frame a host gives, whatever
+    /// the gizmo's space and offset, while the rings keep to the space.
+    #[test]
+    fn the_moving_handles_stand_in_a_frame_of_their_own() {
+        let camera = (
+            &Camera::default(),
+            &GlobalTransform::from(Transform::from_xyz(0.0, -3.0, 0.0)),
+        );
+        let turned = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let target = GlobalTransform::from(Transform::from_rotation(turned));
+        let frame = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let mut gizmo = TransformGizmo::new(Entity::PLACEHOLDER, Entity::PLACEHOLDER);
+        gizmo.space = GizmoSpace::Local;
+        gizmo.offset.rotation = Quat::from_rotation_x(0.3);
+        gizmo.axes_frame = Some(frame);
+        let place = placement(&gizmo, Vec3::ONE, &target, camera).unwrap();
+        let close = |a: Vec3, b: Vec3| a.abs_diff_eq(b, 1e-5);
+        assert!(close(place.reach(GizmoHandle::Arrow(0)), Vec3::Y));
+        assert!(close(place.reach(GizmoHandle::Ball(1)), Vec3::NEG_X));
+        assert!(close(place.reach(GizmoHandle::Plane(2)), Vec3::Z));
+        let spaced = turned * gizmo.offset.rotation;
+        assert!(close(place.reach(GizmoHandle::Ring(0)), spaced * Vec3::X));
+        assert!(close(place.reach(GizmoHandle::Ring(2)), spaced * Vec3::Z));
+
+        // Labelled for a Z-up world, the frame's own X, Y and Z by those
+        // names.
+        gizmo.axes = TransformGizmo::Z_UP;
+        let place = placement(&gizmo, Vec3::ONE, &target, camera).unwrap();
+        assert!(close(place.reach(GizmoHandle::Arrow(2)), frame * Vec3::Y));
+        assert!(close(
+            place.reach(GizmoHandle::Arrow(1)),
+            frame * Vec3::NEG_Z
+        ));
+    }
+
+    /// An arrow standing in a frame of its own is taken and dragged along
+    /// that frame's axis: the target moves along it, and the drag reads the
+    /// distance along it.
+    #[test]
+    fn an_arrow_in_a_frame_of_its_own_moves_along_it() {
+        let frame = Quat::from_rotation_y(-std::f32::consts::FRAC_PI_4);
+        let along = frame * Vec3::X;
+        let (mut app, window, gizmo) = driving(|world, target, camera| {
+            let mut gizmo = TransformGizmo::new(target, camera);
+            gizmo.only = Some(TransformMode::Translate);
+            gizmo.axes_frame = Some(frame);
+            transform_gizmo_entity(world, gizmo)
+        });
+        let (target, camera) = {
+            let gizmo = app.world().get::<TransformGizmo>(gizmo).unwrap();
+            (gizmo.target, gizmo.camera)
+        };
+        let on_screen = |app: &App, at: Vec3| {
+            app.world()
+                .get::<Camera>(camera)
+                .unwrap()
+                .world_to_viewport(app.world().get::<GlobalTransform>(camera).unwrap(), at)
+                .unwrap()
+        };
+        let GizmoSize::World(size) = GIZMO_SIZE else {
+            panic!("sized in the world");
+        };
+        let point_at = |app: &mut App, at: Vec2| {
+            let mut cursor = app.world_mut().get_mut::<Window>(window).unwrap();
+            cursor.set_cursor_position(Some(at));
+            app.update();
+        };
+        let grip = on_screen(&app, along * size * 0.6);
+        point_at(&mut app, grip);
+        assert_eq!(
+            app.world().resource::<GizmoPointer>().hovered,
+            Some((gizmo, GizmoHandle::Arrow(0)))
+        );
+        app.world_mut().resource_mut::<PressedScene>().0 = true;
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+        let further = on_screen(&app, along * size * 1.4);
+        point_at(&mut app, further);
+        let moved = app.world().get::<Transform>(target).unwrap().translation;
+        assert!(
+            moved.length() > size * 0.5 && moved.normalize().abs_diff_eq(along, 1e-3),
+            "moved {moved} along {along}"
+        );
+        let reading = app.world().resource::<GizmoPointer>().readings[0];
+        assert_eq!(reading.axis, Some(0));
+        assert!(
+            (reading.amount - moved.length()).abs() < 1e-4,
+            "{reading:?}"
         );
     }
 

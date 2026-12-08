@@ -99,6 +99,13 @@ pub struct JointGizmo {
     /// the view. It takes nothing from the pointer, so the view and every
     /// other control work as ever.
     pub show_in_hand: bool,
+    /// How strongly a host highlights the gizmo, from 0 to 1: a host pointing
+    /// at it from elsewhere, or showing how much a choice concerns it. At 1
+    /// it is drawn as though in hand, as [`show_in_hand`](Self::show_in_hand)
+    /// draws it; below 1 its resting look stays and the in-hand look is
+    /// drawn over it at that share of its opacity. Like `show_in_hand`, it
+    /// takes nothing from the pointer.
+    pub highlight: f32,
     /// How opaque the gizmo draws, from 0 to 1, over its own look and its
     /// colour's alpha. A host fades a control with it. It is how the gizmo
     /// looks only: a faded gizmo still takes the pointer until it is not
@@ -145,6 +152,7 @@ impl JointGizmo {
             offset: Self::default_offset(motion, axis),
             apply: true,
             show_in_hand: false,
+            highlight: 0.0,
             opacity: 1.0,
             interactive: true,
             key: String::new(),
@@ -812,7 +820,19 @@ fn place_parts(
                 }
             }
         };
-        let in_hand = hot == Some(entity) || gizmo.show_in_hand;
+        // Wholly in hand, wholly at rest, or at rest with the in-hand look
+        // drawn over it as strongly as the host highlights the gizmo. A
+        // highlight that is not a number is none: carried into the range's
+        // alpha it would never equal itself, and re-upload the range every
+        // frame.
+        let strength = if hot == Some(entity) || gizmo.show_in_hand {
+            1.0
+        } else if gizmo.highlight.is_nan() {
+            0.0
+        } else {
+            gizmo.highlight.clamp(0.0, 1.0)
+        };
+        let in_hand = strength >= 1.0;
         for child in children.iter() {
             let Ok((part, mut at, mut part_global, mut visibility, look, resting)) =
                 parts.get_mut(child)
@@ -834,7 +854,7 @@ fn place_parts(
             }
             at.set_if_neq(placed);
             part_global.set_if_neq(GlobalTransform::from(placed));
-            let shown = part.hot == in_hand;
+            let shown = if part.hot { strength > 0.0 } else { !in_hand };
             let wanted = if shown {
                 Visibility::Inherited
             } else {
@@ -849,7 +869,7 @@ fn place_parts(
             };
             // Read before writing: taking an asset mutably marks it changed,
             // which re-uploads it every frame whether or not anything moved.
-            let alpha = range_alpha(gizmo);
+            let alpha = range_alpha(gizmo) * strength;
             let stale = |range: &RangeUniform| range.current != current || range.colour.w != alpha;
             match look {
                 Some(RangeLook::Ring(material))
@@ -958,6 +978,90 @@ mod tests {
             0.0,
             Color::WHITE,
         )
+    }
+
+    /// A joint gizmo highlighted part way shows its resting look with the
+    /// in-hand look over it at that share of its opacity; fully, the in-hand
+    /// look alone, as in hand; not at all, the resting look alone. A strength
+    /// that is not a number shows nothing of the in-hand look.
+    #[test]
+    fn a_partly_highlighted_joint_draws_its_in_hand_look_that_faintly() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<HandleMaterial>>()
+            .init_resource::<Assets<RingRangeMaterial>>()
+            .init_resource::<Assets<BarRangeMaterial>>()
+            .init_resource::<GizmoPointer>()
+            .add_systems(Update, (build_parts, place_parts).chain());
+        app.register_required_components::<Mesh3d, Visibility>();
+        let world = app.world_mut();
+        let camera = world
+            .spawn((
+                Camera::default(),
+                GlobalTransform::from(Transform::from_xyz(0.0, 0.0, 3.0)),
+            ))
+            .id();
+        let body = world
+            .spawn((Transform::IDENTITY, GlobalTransform::IDENTITY))
+            .id();
+        let mut gizmo = joint(JointMotion::Turn, -1.0, 1.0);
+        gizmo.target = body;
+        gizmo.camera = camera;
+        gizmo.colour = Color::srgba(1.0, 0.0, 0.0, 0.8);
+        let gizmo = world.spawn((gizmo, Rest(Transform::IDENTITY, body))).id();
+        app.update();
+        let drawn = |app: &mut App, strength: f32| {
+            app.world_mut()
+                .get_mut::<JointGizmo>(gizmo)
+                .unwrap()
+                .highlight = strength;
+            app.update();
+            let world = app.world_mut();
+            let mut parts = world.query::<(&JointPart, &Visibility, Option<&RangeLook>)>();
+            let mut resting = false;
+            let mut in_hand = None;
+            for (part, visibility, look) in parts.iter(world) {
+                let shown = *visibility != Visibility::Hidden;
+                if part.hot {
+                    let Some(RangeLook::Ring(material)) = look else {
+                        panic!("a ring's range");
+                    };
+                    let alpha = world
+                        .resource::<Assets<RingRangeMaterial>>()
+                        .get(material)
+                        .unwrap()
+                        .range
+                        .colour
+                        .w;
+                    in_hand = shown.then_some(alpha);
+                } else {
+                    resting = shown;
+                }
+            }
+            (resting, in_hand)
+        };
+        assert_eq!(drawn(&mut app, 0.0), (true, None));
+        let (resting, in_hand) = drawn(&mut app, 0.5);
+        assert!(resting, "the resting look stays");
+        assert!((in_hand.unwrap() - 0.4).abs() < 1e-6, "{in_hand:?}");
+        let (resting, in_hand) = drawn(&mut app, 1.0);
+        assert!(!resting, "fully, in hand alone");
+        assert!((in_hand.unwrap() - 0.8).abs() < 1e-6, "{in_hand:?}");
+        assert_eq!(drawn(&mut app, f32::NAN), (true, None));
+        // Taken as none, not carried into the range, where an alpha that is
+        // not a number would never read as up to date.
+        let world = app.world_mut();
+        let alphas: Vec<f32> = world
+            .resource::<Assets<RingRangeMaterial>>()
+            .iter()
+            .map(|(_, material)| material.range.colour.w)
+            .collect();
+        assert!(
+            !alphas.is_empty() && alphas.iter().all(|alpha| *alpha == 0.0),
+            "{alphas:?}"
+        );
+        assert_eq!(drawn(&mut app, 0.0), (true, None), "and back");
     }
 
     /// A joint that stops holds its ends however wide they are, and one that

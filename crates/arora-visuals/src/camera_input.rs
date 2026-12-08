@@ -5,6 +5,17 @@
 //! The bindings default to Studio's: the left button orbits, the right pans,
 //! the wheel zooms.
 //!
+//! **A touch screen drives the same camera.** One finger is the left button:
+//! it orbits, or pans if the bindings pan with the left button. A second
+//! finger landing on the same view turns the gesture into a pinch, as
+//! three.js's OrbitControls does: the point between the two fingers pans the
+//! view and the distance between them zooms it, by the ratio it changed —
+//! spread twice as far apart, the camera stands half as far from its target.
+//! Lifting one of the two leaves the other orbiting from where it is;
+//! lifting the last ends the gesture as a button coming up does. A finger
+//! moves no button and no cursor, so it is followed through the pointer
+//! `bevy_picking` keeps for it.
+//!
 //! **Which way is up is each camera's own**: the controller's
 //! `orbit_constraint`, Bevy's Y by default. A view of a Z-up world, such as a
 //! face's, sets it to that world's up on its camera, and a robot scene's
@@ -75,10 +86,11 @@ use bevy::input::mouse::MouseScrollUnit;
 use bevy::input::touch::TouchPhase;
 use bevy::math::DVec3;
 use bevy::picking::events::{Pointer, PointerPress, PointerScroll};
-use bevy::picking::pointer::PointerButton;
+use bevy::picking::pointer::{PointerButton, PointerId};
 use bevy::prelude::*;
 use bevy::window::{CursorMoved, PrimaryWindow};
 
+use crate::fingers::Fingers;
 use crate::pick::on_the_scene;
 use crate::transform_gizmo::{keeps_press, GizmoPointer, HandleFinder, TransformGizmoSystems};
 
@@ -136,11 +148,24 @@ struct Gesture(Option<Held>);
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Held {
     camera: Entity,
-    button: MouseButton,
+    by: By,
     /// The window the press landed in, whose cursor the gesture follows.
     window: Entity,
-    /// Where that cursor was last frame, in logical pixels.
+    /// Where that cursor or finger was last frame, in logical pixels; for a
+    /// pinch, the point between its two fingers.
     last: Vec2,
+}
+
+/// What holds a gesture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum By {
+    /// A mouse button, followed through its window's cursor.
+    Button(MouseButton),
+    /// One finger, orbiting or panning as the left button would.
+    Finger(PointerId),
+    /// Two fingers, panning by the point between them and zooming by the
+    /// distance between them, which was `span` logical pixels last frame.
+    Pinch { fingers: [PointerId; 2], span: f32 },
 }
 
 /// Where a trackpad's scrolling stands, read from the phases its scrolls
@@ -272,12 +297,15 @@ fn topmost(
         .map(|(entity, ..)| entity)
 }
 
-/// Starts an orbit or a pan on a press that reaches the scene.
+/// Starts an orbit or a pan on a press that reaches the scene, or turns a
+/// finger's into a pinch when a second finger lands on the same view.
+#[allow(clippy::too_many_arguments)]
 fn start_gesture(
     press: On<PointerPress>,
     windows: Query<(), With<Window>>,
     gizmos: Option<Res<GizmoPointer>>,
     finder: HandleFinder,
+    fingers: Fingers,
     all: AllCameras,
     mut cameras: Cameras,
     mut gesture: ResMut<Gesture>,
@@ -296,8 +324,13 @@ fn start_gesture(
         keeps_press(press.button, gizmos, || {
             finder.at(pointer.position, &pointer.target)
         })
-    }) || gesture.0.is_some()
-    {
+    }) {
+        return;
+    }
+    if let Some(held) = gesture.0 {
+        if let Some(pinch) = pinch(held, pointer, &fingers, &all, &mut cameras) {
+            gesture.0 = Some(pinch);
+        }
         return;
     }
     let button = match press.button {
@@ -316,28 +349,82 @@ fn start_gesture(
     let Ok((_, _, bindings, mut controller, _)) = cameras.get_mut(entity) else {
         return;
     };
-    if button == bindings.orbit {
-        controller.start_orbit(None);
-    } else if button == bindings.pan {
-        controller.start_pan(None);
-    } else {
+    if !start(&mut controller, bindings, button) {
         return;
     }
     gesture.0 = Some(Held {
         camera: entity,
-        button,
+        by: if pointer.id.is_touch() {
+            By::Finger(pointer.id)
+        } else {
+            By::Button(button)
+        },
         window,
         last: position,
     });
 }
 
-/// Feeds the gesture in hand the cursor's movement, and ends it when its
-/// button comes up — at once, or carrying on, as the bindings ask.
+/// Starts the motion `button` is bound to, saying whether it is bound to one.
+fn start(controller: &mut PanOrbitCamera, bindings: &CameraBindings, button: MouseButton) -> bool {
+    if button == bindings.orbit {
+        controller.start_orbit(None);
+    } else if button == bindings.pan {
+        controller.start_pan(None);
+    } else {
+        return false;
+    }
+    true
+}
+
+/// The pinch a second finger landing at `pointer` makes of the one-finger
+/// gesture `held`, if it lands on the same view while the first is still
+/// down. The first finger's motion stops where it is, without carrying on,
+/// and a pan begins from the point between the two.
+fn pinch(
+    held: Held,
+    pointer: &Pointer,
+    fingers: &Fingers,
+    all: &AllCameras,
+    cameras: &mut Cameras,
+) -> Option<Held> {
+    let By::Finger(first) = held.by else {
+        return None;
+    };
+    if !pointer.id.is_touch() || pointer.id == first {
+        return None;
+    }
+    let at = fingers.down(first)?;
+    if at.target != pointer.target || camera_under(pointer, all, cameras) != Some(held.camera) {
+        return None;
+    }
+    let (_, _, _, mut controller, _) = cameras.get_mut(held.camera).ok()?;
+    controller.end_move();
+    controller.current_motion = CurrentMotion::Stationary;
+    controller.start_pan(None);
+    Some(Held {
+        by: By::Pinch {
+            fingers: [first, pointer.id],
+            span: at.position.distance(pointer.position),
+        },
+        last: at.position.midpoint(pointer.position),
+        ..held
+    })
+}
+
+/// Feeds the gesture in hand the cursor's or the fingers' movement, and ends
+/// it when its button comes up or its last finger lifts — at once, or
+/// carrying on, as the bindings ask.
 fn drag(
     buttons: Res<ButtonInput<MouseButton>>,
     mut moves: MessageReader<CursorMoved>,
+    fingers: Fingers,
     gizmos: Option<Res<GizmoPointer>>,
-    mut cameras: Query<(&mut PanOrbitCamera, &CameraBindings)>,
+    mut cameras: Query<(
+        &mut PanOrbitCamera,
+        &CameraBindings,
+        &mut Transform,
+        Option<&mut Projection>,
+    )>,
     mut gesture: ResMut<Gesture>,
 ) {
     // Where the latest move in the gesture's window put the cursor, wherever
@@ -351,7 +438,9 @@ fn drag(
     let Some(held) = gesture.0 else {
         return;
     };
-    let Ok((mut controller, bindings)) = cameras.get_mut(held.camera) else {
+    let Ok((mut controller, bindings, mut transform, mut projection)) =
+        cameras.get_mut(held.camera)
+    else {
         gesture.0 = None;
         return;
     };
@@ -365,23 +454,88 @@ fn drag(
         gesture.0 = None;
         return;
     }
-    if !buttons.pressed(held.button) {
+    let end = |controller: &mut PanOrbitCamera| {
         controller.end_move();
         if !bindings.inertia {
             controller.current_motion = CurrentMotion::Stationary;
         }
-        gesture.0 = None;
-        return;
-    }
-    // The cursor is followed on the window or off it ([module docs](self)).
-    // The movement is sent every frame, zero when the cursor held still: the
-    // controller keeps applying the last input it was sent until another
-    // replaces it, so a frame that sent nothing would turn the view again by
-    // the previous frame's movement.
-    let cursor = moved.unwrap_or(held.last);
-    controller.send_screenspace_input(cursor - held.last);
+    };
+    // Where the gesture's pointer is now, and how far a pinch's fingers are
+    // apart. The movement is sent every frame, zero when the pointer held
+    // still: the controller keeps applying the last input it was sent until
+    // another replaces it, so a frame that sent nothing would turn the view
+    // again by the previous frame's movement.
+    let (at, by) = match held.by {
+        By::Button(button) => {
+            if !buttons.pressed(button) {
+                end(&mut controller);
+                gesture.0 = None;
+                return;
+            }
+            // The cursor is followed on the window or off it ([module
+            // docs](self)).
+            (moved.unwrap_or(held.last), held.by)
+        }
+        By::Finger(finger) => {
+            let Some(at) = fingers.down(finger) else {
+                end(&mut controller);
+                gesture.0 = None;
+                return;
+            };
+            (at.position, held.by)
+        }
+        By::Pinch {
+            fingers: pair,
+            span,
+        } => match pair.map(|finger| fingers.down(finger).map(|at| at.position)) {
+            [Some(a), Some(b)] => {
+                let apart = a.distance(b);
+                // Fingers so close they are one point say nothing about a
+                // zoom; the span is kept until they part.
+                if apart >= 1.0 && span >= 1.0 {
+                    zoom_by(
+                        f64::from(span / apart),
+                        &mut controller,
+                        bindings,
+                        &mut transform,
+                        projection.as_deref_mut(),
+                    );
+                }
+                (
+                    a.midpoint(b),
+                    By::Pinch {
+                        fingers: pair,
+                        span: if apart >= 1.0 { apart } else { span },
+                    },
+                )
+            }
+            // One finger lifted: the other orbits on from where it is.
+            [Some(left), None] | [None, Some(left)] => {
+                let finger = pair[usize::from(fingers.down(pair[0]).is_none())];
+                controller.end_move();
+                controller.current_motion = CurrentMotion::Stationary;
+                if !start(&mut controller, bindings, MouseButton::Left) {
+                    gesture.0 = None;
+                    return;
+                }
+                gesture.0 = Some(Held {
+                    by: By::Finger(finger),
+                    last: left,
+                    ..held
+                });
+                return;
+            }
+            [None, None] => {
+                end(&mut controller);
+                gesture.0 = None;
+                return;
+            }
+        },
+    };
+    controller.send_screenspace_input(at - held.last);
     gesture.0 = Some(Held {
-        last: cursor,
+        last: at,
+        by,
         ..held
     });
 }
@@ -434,40 +588,56 @@ fn zoom(
         if pixels == 0.0 {
             return;
         }
-        if let Ok(mut projection) = projections.get_mut(entity) {
-            if let Projection::Orthographic(lens) = &mut *projection {
-                zoom_orthographic(
-                    lens,
-                    &mut controller,
-                    &mut transform,
-                    pixels,
-                    bindings.zoom_speed,
-                );
-                return;
-            }
-        }
-        let distance = controller.last_anchor_depth().abs();
-        let closer = dolly(distance, pixels, bindings.zoom_speed).clamp(
-            f64::from(bindings.min_distance),
-            f64::from(bindings.max_distance),
+        zoom_by(
+            dolly(1.0, pixels, bindings.zoom_speed),
+            &mut controller,
+            bindings,
+            &mut transform,
+            projections.get_mut(entity).ok().as_deref_mut(),
         );
-        let forward = transform.forward().as_vec3();
-        transform.translation += forward * (distance - closer) as f32;
-        controller.last_anchor_depth = -closer;
-        // An orbit or pan still carrying on turns about the target where it
-        // now stands.
-        if let CurrentMotion::Momentum {
-            velocity: Velocity::Orbit { anchor, .. } | Velocity::Pan { anchor, .. },
-            ..
-        } = &mut controller.current_motion
-        {
-            anchor.z = -closer;
-        }
     }
 }
 
-/// Zooms an orthographic camera by scaling its projection by the zoom's
-/// factor for `pixels` of scrolling.
+/// Zooms a camera by `factor`: its distance to its target is scaled by it,
+/// within the bindings' bounds, or under an orthographic projection the
+/// projection's scale is.
+fn zoom_by(
+    factor: f64,
+    controller: &mut PanOrbitCamera,
+    bindings: &CameraBindings,
+    transform: &mut Transform,
+    projection: Option<&mut Projection>,
+) {
+    if let Some(Projection::Orthographic(lens)) = projection {
+        zoom_orthographic(lens, controller, transform, factor as f32);
+        return;
+    }
+    let distance = controller.last_anchor_depth().abs();
+    let closer = (distance * factor).clamp(
+        f64::from(bindings.min_distance),
+        f64::from(bindings.max_distance),
+    );
+    let forward = transform.forward().as_vec3();
+    transform.translation += forward * (distance - closer) as f32;
+    stand_at(controller, closer);
+}
+
+/// Puts a camera's target `depth` along its axis, and the anchor of any
+/// motion in hand or carrying on with it, so the motion turns about or
+/// carries the target where it now stands.
+fn stand_at(controller: &mut PanOrbitCamera, depth: f64) {
+    controller.last_anchor_depth = -depth;
+    match &mut controller.current_motion {
+        CurrentMotion::UserControlled { anchor, .. }
+        | CurrentMotion::Momentum {
+            velocity: Velocity::Orbit { anchor, .. } | Velocity::Pan { anchor, .. },
+            ..
+        } => anchor.z = -depth,
+        _ => {}
+    }
+}
+
+/// Zooms an orthographic camera by scaling its projection by `factor`.
 ///
 /// The controller keeps an orthographic camera at a depth from its target set
 /// by the scale. It is moved there along its axis here, at once, with its
@@ -479,10 +649,9 @@ fn zoom_orthographic(
     lens: &mut OrthographicProjection,
     controller: &mut PanOrbitCamera,
     transform: &mut Transform,
-    pixels: f32,
-    zoom_speed: f32,
+    factor: f32,
 ) {
-    lens.scale *= dolly(1.0, pixels, zoom_speed) as f32;
+    lens.scale *= factor;
     let settings = &controller.orthographic;
     let depth = f64::from((settings.scale_to_near_clip * lens.scale).clamp(
         settings.near_clip_limits.start,
@@ -491,14 +660,7 @@ fn zoom_orthographic(
     let distance = controller.last_anchor_depth().abs();
     let forward = transform.forward().as_vec3();
     transform.translation += forward * (distance - depth) as f32;
-    controller.last_anchor_depth = -depth;
-    if let CurrentMotion::Momentum {
-        velocity: Velocity::Orbit { anchor, .. } | Velocity::Pan { anchor, .. },
-        ..
-    } = &mut controller.current_motion
-    {
-        anchor.z = -depth;
-    }
+    stand_at(controller, depth);
 }
 
 /// Where a camera at `at`, `depth` from its target along its axis, stands
@@ -707,7 +869,7 @@ mod tests {
         let mut lens = OrthographicProjection::default_3d();
         // Looking down −Z at the origin, a million units away.
         let mut at = Transform::from_xyz(0.0, 0.0, 1.0e6);
-        zoom_orthographic(&mut lens, &mut controller, &mut at, 100.0, 1.0);
+        zoom_orthographic(&mut lens, &mut controller, &mut at, 0.95);
         let CurrentMotion::Momentum {
             velocity: Velocity::Orbit { anchor, .. },
             ..
@@ -783,10 +945,12 @@ mod tests {
         let other = world.spawn_empty().id();
         let mut controller = PanOrbitCamera::default();
         controller.start_orbit(None);
-        let camera = world.spawn((controller, CameraBindings::default())).id();
+        let camera = world
+            .spawn((controller, CameraBindings::default(), Transform::default()))
+            .id();
         world.insert_resource(Gesture(Some(Held {
             camera,
-            button: MouseButton::Left,
+            by: By::Button(MouseButton::Left),
             window,
             last: Vec2::new(10.0, 10.0),
         })));
@@ -850,5 +1014,277 @@ mod tests {
         pad.coasting(TouchPhase::Ended, 0.2);
         assert!(!pad.coasting(TouchPhase::Started, 0.6));
         assert!(!pad.coasting(TouchPhase::Moved, 0.7));
+    }
+
+    /// What the camera's controller was last sent, and as which motion.
+    fn motion(world: &World, camera: Entity) -> Option<(&'static str, Vec2)> {
+        use bevy::camera_controller::pan_orbit_camera::controller::inputs::MotionInputs;
+
+        match &world.get::<PanOrbitCamera>(camera)?.current_motion {
+            CurrentMotion::UserControlled { motion_inputs, .. } => {
+                let (kind, inputs) = match motion_inputs {
+                    MotionInputs::OrbitZoom {
+                        screenspace_inputs, ..
+                    } => ("orbit", screenspace_inputs),
+                    MotionInputs::PanZoom {
+                        screenspace_inputs, ..
+                    } => ("pan", screenspace_inputs),
+                    MotionInputs::Zoom { .. } => return None,
+                };
+                Some((
+                    kind,
+                    inputs
+                        .iter_unsmoothed()
+                        .next()
+                        .map_or(Vec2::ZERO, |(_, input)| input),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// A world with the camera's input observers and its drag, a window, and
+    /// a camera five metres from its target drawing to the whole of it. Its
+    /// fingers are moved by `PointerInput`, as `bevy_picking` moves them.
+    struct Touching {
+        world: World,
+        window: Entity,
+        camera: Entity,
+        drag: bevy::ecs::system::SystemId,
+        receive: bevy::ecs::system::SystemId,
+    }
+
+    impl Touching {
+        fn new(projection: Projection) -> Self {
+            use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
+            use bevy::picking::pointer::PointerInput;
+            use bevy::window::WindowRef;
+
+            let mut world = World::new();
+            world.init_resource::<Gesture>();
+            world.init_resource::<Trackpad>();
+            world.init_resource::<Time>();
+            world.init_resource::<ButtonInput<MouseButton>>();
+            world.init_resource::<Messages<CursorMoved>>();
+            world.init_resource::<Messages<PointerInput>>();
+            world.init_resource::<bevy::picking::pointer::PointerMap>();
+            world.add_observer(start_gesture);
+            let window = world.spawn(Window::default()).id();
+            let camera = world
+                .spawn((
+                    Camera {
+                        computed: ComputedCameraValues {
+                            target_info: Some(RenderTargetInfo {
+                                physical_size: UVec2::splat(400),
+                                scale_factor: 1.0,
+                            }),
+                            ..default()
+                        },
+                        ..default()
+                    },
+                    RenderTarget::Window(WindowRef::Entity(window)),
+                    CameraBindings::default(),
+                    projection,
+                    Transform::from_xyz(0.0, 0.0, 5.0),
+                ))
+                .id();
+            world
+                .get_mut::<PanOrbitCamera>(camera)
+                .unwrap()
+                .last_anchor_depth = -5.0;
+            let drag = world.register_system(drag);
+            let receive = world.register_system(PointerInput::receive);
+            Self {
+                world,
+                window,
+                camera,
+                drag,
+                receive,
+            }
+        }
+
+        fn location(&self, at: Vec2) -> bevy::picking::pointer::Location {
+            use bevy::window::WindowRef;
+            bevy::picking::pointer::Location {
+                target: NormalizedRenderTarget::Window(
+                    WindowRef::Entity(self.window).normalize(None).unwrap(),
+                ),
+                position: at,
+            }
+        }
+
+        /// Puts finger `id` down at `at`, as a touch starting there does: its
+        /// pointer is spawned, pressed, and the press reaches the window.
+        fn land(&mut self, id: u64, at: Vec2) {
+            use bevy::picking::backend::HitData;
+            use bevy::picking::pointer::{PointerAction, PointerInput, PointerLocation};
+
+            let location = self.location(at);
+            let finger = PointerId::Touch(id);
+            self.world
+                .spawn((finger, PointerLocation::new(location.clone())));
+            self.world.write_message(PointerInput::new(
+                finger,
+                location.clone(),
+                PointerAction::Press(PointerButton::Primary),
+            ));
+            self.world.run_system(self.receive).unwrap();
+            self.world.trigger(PointerPress {
+                entity: self.window,
+                pointer: Pointer::new(finger, location),
+                button: PointerButton::Primary,
+                hit: HitData::new(self.window, 0.0, None, None),
+                count: 1,
+            });
+            self.world.flush();
+        }
+
+        fn act(&mut self, id: u64, at: Vec2, action: bevy::picking::pointer::PointerAction) {
+            use bevy::picking::pointer::PointerInput;
+            let location = self.location(at);
+            self.world
+                .write_message(PointerInput::new(PointerId::Touch(id), location, action));
+            self.world.run_system(self.receive).unwrap();
+        }
+
+        fn slide(&mut self, id: u64, at: Vec2) {
+            self.act(
+                id,
+                at,
+                bevy::picking::pointer::PointerAction::Move { delta: Vec2::ZERO },
+            );
+        }
+
+        fn lift(&mut self, id: u64, at: Vec2) {
+            self.act(
+                id,
+                at,
+                bevy::picking::pointer::PointerAction::Release(PointerButton::Primary),
+            );
+        }
+
+        /// One frame of the drag.
+        fn frame(&mut self) -> Option<(&'static str, Vec2)> {
+            use bevy::picking::pointer::PointerInput;
+            self.world.run_system(self.drag).unwrap();
+            self.world.resource_mut::<Messages<PointerInput>>().update();
+            self.world.resource_mut::<Messages<CursorMoved>>().update();
+            motion(&self.world, self.camera)
+        }
+
+        fn distance(&self) -> f32 {
+            self.world
+                .get::<Transform>(self.camera)
+                .unwrap()
+                .translation
+                .z
+        }
+    }
+
+    /// One finger orbits by its own movement, which moves no cursor and no
+    /// button. A second finger on the view makes a pinch: spreading the two
+    /// zooms by the ratio of their spans without panning, and moving both
+    /// pans by the point between them. Lifting one leaves the other
+    /// orbiting, and lifting it ends the gesture without carrying on.
+    #[test]
+    fn a_finger_orbits_and_two_pinch() {
+        let mut touch = Touching::new(Projection::Perspective(default()));
+        touch.land(1, Vec2::new(100.0, 200.0));
+        assert_eq!(touch.frame(), Some(("orbit", Vec2::ZERO)));
+        touch.slide(1, Vec2::new(110.0, 205.0));
+        assert_eq!(touch.frame(), Some(("orbit", Vec2::new(10.0, 5.0))));
+
+        touch.land(2, Vec2::new(310.0, 205.0));
+        assert_eq!(
+            touch.frame(),
+            Some(("pan", Vec2::ZERO)),
+            "a second finger pans from the point between the two"
+        );
+        assert!((touch.distance() - 5.0).abs() < 1e-4);
+        // From 200 apart to 300, about the same midpoint.
+        touch.slide(1, Vec2::new(60.0, 205.0));
+        touch.slide(2, Vec2::new(360.0, 205.0));
+        assert_eq!(
+            touch.frame(),
+            Some(("pan", Vec2::ZERO)),
+            "a spread pans not"
+        );
+        assert!(
+            (touch.distance() - 5.0 * 200.0 / 300.0).abs() < 1e-3,
+            "spread by half again, a third closer: {}",
+            touch.distance()
+        );
+        let controller = touch.world.get::<PanOrbitCamera>(touch.camera).unwrap();
+        assert!(
+            (controller.anchor_view_space().unwrap().z + f64::from(touch.distance())).abs() < 1e-3,
+            "the pan in hand carries the target where it now stands"
+        );
+        touch.slide(1, Vec2::new(80.0, 215.0));
+        touch.slide(2, Vec2::new(380.0, 215.0));
+        assert_eq!(touch.frame(), Some(("pan", Vec2::new(20.0, 10.0))));
+        assert!(
+            (touch.distance() - 5.0 * 200.0 / 300.0).abs() < 1e-3,
+            "a pan zooms not"
+        );
+
+        touch.lift(2, Vec2::new(380.0, 215.0));
+        assert_eq!(
+            touch.frame(),
+            Some(("orbit", Vec2::ZERO)),
+            "the finger left down orbits"
+        );
+        touch.slide(1, Vec2::new(90.0, 215.0));
+        assert_eq!(touch.frame(), Some(("orbit", Vec2::new(10.0, 0.0))));
+        touch.lift(1, Vec2::new(90.0, 215.0));
+        assert_eq!(touch.frame(), None, "lifted, it stops");
+        assert!(touch.world.resource::<Gesture>().0.is_none());
+    }
+
+    /// A pinch over an orthographic camera scales its projection by the
+    /// ratio of the fingers' spans, as a scroll scales it by its factor.
+    #[test]
+    fn a_pinch_zooms_an_orthographic_camera_by_its_scale() {
+        let mut touch = Touching::new(Projection::Orthographic(
+            OrthographicProjection::default_3d(),
+        ));
+        touch.land(1, Vec2::new(100.0, 200.0));
+        touch.land(2, Vec2::new(300.0, 200.0));
+        touch.frame();
+        touch.slide(1, Vec2::new(150.0, 200.0));
+        touch.slide(2, Vec2::new(250.0, 200.0));
+        touch.frame();
+        let Some(Projection::Orthographic(lens)) = touch.world.get::<Projection>(touch.camera)
+        else {
+            panic!("still orthographic");
+        };
+        assert!(
+            (lens.scale - 2.0).abs() < 1e-5,
+            "pinched to half: {}",
+            lens.scale
+        );
+    }
+
+    /// A second finger on another view, or after the first has lifted, is no
+    /// pinch.
+    #[test]
+    fn a_pinch_needs_both_fingers_on_the_view() {
+        let mut touch = Touching::new(Projection::Perspective(default()));
+        touch.land(1, Vec2::new(100.0, 200.0));
+        touch.frame();
+        // Outside the camera's 400-pixel viewport.
+        touch.land(2, Vec2::new(500.0, 200.0));
+        assert_eq!(
+            touch.frame(),
+            Some(("orbit", Vec2::ZERO)),
+            "still one finger's"
+        );
+        touch.lift(1, Vec2::new(100.0, 200.0));
+        touch.frame();
+        touch.land(3, Vec2::new(300.0, 200.0));
+        assert_eq!(
+            touch.frame(),
+            Some(("orbit", Vec2::ZERO)),
+            "a finger after the last one lifted starts a gesture of its own"
+        );
     }
 }

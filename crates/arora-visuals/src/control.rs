@@ -21,7 +21,7 @@
 //! abandoned instead — by the host ([`GizmoDrags::cancel_drag`]), or by the
 //! control being removed, replaced, hidden or made not `interactive` while
 //! the button is down. Hidden counts however the gizmo comes not to show:
-//! by its driver or a ghosting, or by anything above it in the hierarchy,
+//! by its driver, or by anything above it in the hierarchy,
 //! such as a host hiding the instance the gizmo sits under; the drag is
 //! cancelled in the frame after the one it is hidden in. Nothing follows
 //! the closing event. Every event of a drag carries the same `gesture`, a
@@ -152,8 +152,8 @@
 //! - **A pose that is not one moves nothing**: a pose set with a value that
 //!   is not a number or a zero rotation is refused, as is one for a target
 //!   with no transform to set.
-//! - **A control that does not show takes no input.** Hidden by its driver
-//!   or by a ghosting, its gizmo takes no press from the frame after the one
+//! - **A control that does not show takes no input.** Hidden by its driver,
+//!   its gizmo takes no press from the frame after the one
 //!   it is hidden in, and a drag in hand is cancelled, as one is when the
 //!   control is made not `interactive`. A press in the frame it is hidden in can
 //!   still be reported: a press with another button than the primary is
@@ -201,7 +201,6 @@ use bevy::prelude::*;
 use bevy::window::RequestRedraw;
 use serde::{Deserialize, Serialize};
 
-use crate::ghost::Ghost;
 use crate::instance::{EntityInstance, InstanceIndex, InstanceSystems};
 use crate::joint_gizmo::{JointDrag, JointGizmo};
 use crate::transform_gizmo::{
@@ -343,6 +342,9 @@ pub enum Mode {
 }
 
 /// A control to add.
+// Parsed once per add and moved a few times, so a transform control's many
+// optional fields are not worth boxing to shrink a joint control's.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Control {
@@ -383,6 +385,12 @@ pub enum Control {
         /// Each ring about its axis when absent.
         #[serde(default, rename = "ringAxes")]
         ring_axes: Option<[[f32; 3]; 3]>,
+        /// The frame the arrows, squares and balls stand in, where it is not
+        /// `local`'s ([`TransformGizmo::axes_frame`]): its turn as
+        /// `[x, y, z, w]` in the driver's frame, as a pose's rotation is.
+        /// In the world's or, if `local`, the target's own when absent.
+        #[serde(default, rename = "axesFrame")]
+        axes_frame: Option<[f32; 4]>,
         /// Its size; its view's when absent ([`ControlSize`]).
         #[serde(default)]
         size: Option<GizmoSize>,
@@ -430,8 +438,9 @@ pub enum ControlCommand {
     },
     /// Changes how a control looks or works, in place: a joint control's
     /// `color`, a transform control's `colors`, its rings' `ringColors` and
-    /// `ringAxes`, whether it is `local` and whether it `faceViewer`s, and
-    /// for either its `size`, its `opacity` and whether it is `interactive`. What is
+    /// `ringAxes`, the frame its arrows stand in (`axesFrame`), whether it
+    /// is `local` and whether it `faceViewer`s, and for either its `size`,
+    /// its `opacity` and whether it is `interactive`. What is
     /// absent stays as it is, and what the control's kind does not take is
     /// ignored, so one command can recolour controls of both kinds.
     ///
@@ -460,6 +469,13 @@ pub enum ControlCommand {
         /// axes again, send `[[1, 0, 0], [0, 1, 0], [0, 0, 1]]`.
         #[serde(default, rename = "ringAxes")]
         ring_axes: Option<[[f32; 3]; 3]>,
+        /// The frame the arrows, squares and balls stand in from now on
+        /// ([`TransformGizmo::axes_frame`]), as an add takes it, or `null`
+        /// to stand them as `local` says again. Cheap enough to send every
+        /// frame it moves, as `ringAxes` is, and like them best sent only
+        /// when it changes.
+        #[serde(default, rename = "axesFrame", deserialize_with = "present")]
+        axes_frame: Option<Option<[f32; 4]>>,
         #[serde(default)]
         local: Option<bool>,
         #[serde(default)]
@@ -472,16 +488,55 @@ pub enum ControlCommand {
         #[serde(default, rename = "faceViewer")]
         face_viewer: Option<bool>,
     },
-    /// Draws a control as the one under the pointer is drawn, or stops: a
-    /// host pointing at it from elsewhere. `handle` names one handle of a
-    /// transform control, in the form the overlay gives it; the whole control
-    /// when absent.
+    /// Draws a control toward the look of the one under the pointer, or
+    /// stops: a host pointing at it from elsewhere. `handle` names one handle
+    /// of a transform control, in the form the overlay gives it; the whole
+    /// control when absent. `strength`, from 0 to 1, is how far toward that
+    /// look it is drawn while `on`: all the way when absent, which is the
+    /// look of the one under the pointer. A highlight sent again replaces
+    /// the strength the last one gave the same handle, or the whole control.
     Highlight {
         key: String,
         #[serde(default)]
         handle: Option<GizmoHandle>,
         on: bool,
+        #[serde(default)]
+        strength: Option<f32>,
     },
+}
+
+/// A field that may be absent, `null` or a value, told apart: absent is
+/// `None`, `null` is `Some(None)`. Serde's `default` gives the absent case.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// The turn a driver gives as `[x, y, z, w]` in its frame, in the world; none
+/// for one that is not a turn.
+fn frame_turn(raw: &[f32; 4], frame: &DriverFrame) -> Option<Quat> {
+    let turn = Quat::from_array(*raw);
+    if !turn.is_finite() || turn.length() < 1e-3 {
+        log::warn!("{raw:?} is not a turn; the arrows keep their frame");
+        return None;
+    }
+    let c = frame.0;
+    Some(c.inverse() * turn.normalize() * c)
+}
+
+/// How strongly a highlight command draws its control or handle: the
+/// strength it asks for, held between 0 and 1, all the way when it asks for
+/// none, and not at all when it is off. A strength that is not a number is
+/// none.
+fn highlight_level(on: bool, strength: Option<f32>) -> f32 {
+    match strength.unwrap_or(1.0) {
+        _ if !on => 0.0,
+        strength if strength.is_nan() => 0.0,
+        strength => strength.clamp(0.0, 1.0),
+    }
 }
 
 impl ControlCommand {
@@ -608,9 +663,9 @@ impl ControlCommands {
     }
 }
 
-/// On a control the driver has hidden. A view also hides controls on its own
-/// account (on a ghosted instance, say), and shows a control again only when
-/// neither wants it hidden.
+/// On a control the driver has hidden. A control shows exactly when its
+/// driver has not hidden it: nothing else about its instance — its being
+/// ghosted included — hides it.
 #[derive(Component)]
 pub struct HiddenByDriver;
 
@@ -828,8 +883,8 @@ struct Placed {
     made_at: Option<GizmoSize>,
     /// The fade toward `opacity` under way, if one is.
     fade: Option<Fade>,
-    /// Whether its gizmo shows: drawn, and hidden neither by the host nor by
-    /// its instance's being ghosted. While it does not, an opacity asked for
+    /// Whether its gizmo shows: drawn, and not hidden by the host. While it
+    /// does not, an opacity asked for
     /// is taken at once rather than faded to, so a control added dimmed, or
     /// dimmed while hidden, never shows at full strength on its way there.
     shown: bool,
@@ -997,11 +1052,11 @@ impl Plugin for ControlsPlugin {
                     // frame is drawn at its size in it.
                     size_controls
                         .after(ControlSystems::Commands)
-                        .before(hide_ghosted),
+                        .before(show_as_driven),
                     // After the commands, so a control added this frame is
                     // hidden in it, and before the fade reads whether a
                     // control shows.
-                    hide_ghosted
+                    show_as_driven
                         .after(ControlSystems::Commands)
                         .before(ControlSystems::Fade),
                     // After whatever hides a control this frame, and before
@@ -1128,7 +1183,7 @@ fn run_passes(world: &mut World) {
 
 /// Makes each control's gizmo take the pointer only while its driver wants
 /// it to and it shows. A gizmo's hit test reads last frame's visibility, so a
-/// control hidden — by its driver or by a ghosting — would go on taking
+/// control its driver hid would go on taking
 /// presses, and a drag in hand would go on reporting until released. Not
 /// interactive, it takes neither from the next frame on, and a drag in hand
 /// ends; the driver's own setting is kept on the control, and comes back
@@ -1207,7 +1262,7 @@ fn fade(
     let mut fading = false;
     for placed in controls.0.values_mut() {
         // Drawn after this, in the frame's own `PostUpdate`, unless hidden:
-        // whatever hides a control, the host or a ghosting, does it here.
+        // the host's hiding a control is done here.
         placed.shown = visibility
             .get(placed.gizmo)
             .is_ok_and(|visibility| *visibility != Visibility::Hidden);
@@ -1241,40 +1296,20 @@ fn fade(
     }
 }
 
-/// A control's gizmo of either kind, with whether it shows and whether its
-/// driver hid it.
-type Showing = (
-    Option<&'static JointGizmo>,
-    Option<&'static TransformGizmo>,
-    &'static mut Visibility,
-    Has<HiddenByDriver>,
-);
+/// A control's gizmo, with whether it shows and whether its driver hid it.
+type Showing = (&'static mut Visibility, Has<HiddenByDriver>);
 
-/// Hides the controls on a ghosted instance: a ghost shows where an instance
-/// is, not something to take hold of. A control shows only when neither the
-/// ghosting nor the driver hides it. Only the controls placed here are
-/// touched; a gizmo a host spawned for itself keeps whatever it was given.
-fn hide_ghosted(
-    controls: Res<Controls>,
-    mut gizmos: Query<Showing>,
-    ghosts: Query<(), With<Ghost>>,
-    parents: Query<&ChildOf>,
-) {
+/// Shows each control its driver has not hidden, and hides each it has.
+/// Nothing else hides one: the ghost look and whether a control shows are
+/// separate choices, both the driver's, so a ghosted instance's controls show
+/// as any other's. Only the controls placed here are touched; a gizmo a host
+/// spawned for itself keeps whatever it was given.
+fn show_as_driven(controls: Res<Controls>, mut gizmos: Query<Showing>) {
     for placed in controls.0.values() {
-        let Ok((joint, transform, mut visibility, hidden_by_driver)) = gizmos.get_mut(placed.gizmo)
-        else {
+        let Ok((mut visibility, hidden_by_driver)) = gizmos.get_mut(placed.gizmo) else {
             continue;
         };
-        let Some(target) = joint
-            .map(|gizmo| gizmo.target)
-            .or(transform.map(|gizmo| gizmo.target))
-        else {
-            continue;
-        };
-        let ghosted = std::iter::once(target)
-            .chain(parents.iter_ancestors(target))
-            .any(|entity| ghosts.contains(entity));
-        let wanted = if ghosted || hidden_by_driver {
+        let wanted = if hidden_by_driver {
             Visibility::Hidden
         } else {
             Visibility::Inherited
@@ -1612,6 +1647,7 @@ fn carry_out(
                         colors,
                         ring_colors,
                         ring_axes,
+                        axes_frame,
                         size,
                         face_viewer,
                     } => {
@@ -1641,6 +1677,9 @@ fn carry_out(
                                 colours: colors.as_ref().and_then(colours).unwrap_or(base.colours),
                                 ring_colours: ring_colors.as_ref().and_then(colours),
                                 ring_axes: ring_axes.as_ref().and_then(directions),
+                                axes_frame: axes_frame
+                                    .as_ref()
+                                    .and_then(|raw| frame_turn(raw, &frame)),
                                 modes,
                                 space: if local {
                                     GizmoSpace::Local
@@ -1780,6 +1819,7 @@ fn carry_out(
                 colors,
                 ring_colors,
                 ring_axes,
+                axes_frame,
                 local,
                 opacity,
                 interactive,
@@ -1810,6 +1850,7 @@ fn carry_out(
                                 colors,
                                 ring_colors,
                                 ring_axes,
+                                axes_frame,
                                 local,
                                 opacity,
                                 interactive,
@@ -1874,6 +1915,23 @@ fn carry_out(
                             gizmo.ring_axes = Some(rings);
                         }
                     }
+                    // Written only when it differs, as the rings' axes are.
+                    // A frame that is not a turn leaves the one in place.
+                    let turned = match &axes_frame {
+                        Some(Some(raw)) => controls
+                            .0
+                            .get(&key)
+                            .map(|placed| DriverFrame::of(placed.camera, &frames, &app_frame))
+                            .and_then(|driver| frame_turn(raw, &driver))
+                            .map(Some),
+                        Some(None) => Some(None),
+                        None => None,
+                    };
+                    if let Some(turned) = turned {
+                        if gizmo.axes_frame != turned {
+                            gizmo.axes_frame = turned;
+                        }
+                    }
                     if let Some(local) = local {
                         gizmo.space = if local {
                             GizmoSpace::Local
@@ -1888,6 +1946,7 @@ fn carry_out(
                         && colors.is_none()
                         && ring_colors.is_none()
                         && ring_axes.is_none()
+                        && axes_frame.is_none()
                         && local.is_none()
                         && face_viewer.is_none()
                         && !common
@@ -1908,6 +1967,7 @@ fn carry_out(
                         && (colors.is_some()
                             || ring_colors.is_some()
                             || ring_axes.is_some()
+                            || axes_frame.is_some()
                             || local.is_some()
                             || face_viewer.is_some())
                         && !common
@@ -1916,7 +1976,12 @@ fn carry_out(
                     }
                 }
             }
-            ControlCommand::Highlight { key, handle, on } => {
+            ControlCommand::Highlight {
+                key,
+                handle,
+                on,
+                strength,
+            } => {
                 // Waits for a control added in this pass, as a configure does.
                 let gizmo = controls.0.get(&key).map(|placed| placed.gizmo);
                 let spawned = gizmo.is_some_and(|gizmo| {
@@ -1932,7 +1997,12 @@ fn carry_out(
                             &mut waiting,
                             &mut holds,
                             if placed { Hold::All } else { Hold::ForAdd },
-                            ControlCommand::Highlight { key, handle, on },
+                            ControlCommand::Highlight {
+                                key,
+                                handle,
+                                on,
+                                strength,
+                            },
                         );
                     } else {
                         log::debug!("no control {key:?} to highlight");
@@ -1940,19 +2010,23 @@ fn carry_out(
                     continue;
                 };
                 again = true;
+                let strength = highlight_level(on, strength);
                 if let Ok(mut gizmo) = transform_gizmos.get_mut(gizmo) {
-                    match (handle, on) {
-                        (Some(handle), true) => {
-                            if !gizmo.highlight.contains(&handle) {
-                                gizmo.highlight.push(handle);
+                    match handle {
+                        Some(handle) => {
+                            gizmo.highlight.retain(|(listed, _)| *listed != handle);
+                            if strength > 0.0 {
+                                gizmo.highlight.push((handle, strength));
                             }
                         }
-                        (Some(handle), false) => gizmo.highlight.retain(|h| *h != handle),
-                        (None, true) => gizmo.highlight = GizmoHandle::ALL.to_vec(),
-                        (None, false) => gizmo.highlight.clear(),
+                        None if strength > 0.0 => {
+                            gizmo.highlight =
+                                GizmoHandle::ALL.map(|handle| (handle, strength)).to_vec();
+                        }
+                        None => gizmo.highlight.clear(),
                     }
                 } else if let Ok(mut gizmo) = joint_gizmos.get_mut(gizmo) {
-                    gizmo.show_in_hand = on;
+                    gizmo.highlight = strength;
                 }
             }
         }
@@ -2689,6 +2763,7 @@ mod tests {
                     face_viewer: false,
                     ring_colors: None,
                     ring_axes: None,
+                    axes_frame: None,
                 },
             ),
         );
@@ -2794,6 +2869,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         }
     }
 
@@ -2863,6 +2939,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         send(&mut app, add("viewed", whole(None)));
         send(&mut app, add("own", whole(Some(GizmoSize::World(1.0)))));
@@ -2892,6 +2969,7 @@ mod tests {
                 face_viewer: None,
                 ring_colors: None,
                 ring_axes: None,
+                axes_frame: None,
             },
         );
         assert_eq!(size_of(&app, "viewed"), GizmoSize::Pixels(40.0));
@@ -2958,6 +3036,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         }
     }
 
@@ -3183,6 +3262,7 @@ mod tests {
             face_viewer,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         send(&mut app, configure(Some(true)));
         assert!(facing(&app));
@@ -3234,6 +3314,7 @@ mod tests {
                 colors: None,
                 ring_colors: Some([hex("#00ff00"), hex("#0000ff"), hex("#ff0000")]),
                 ring_axes: None,
+                axes_frame: None,
                 local: None,
                 opacity: None,
                 interactive: None,
@@ -3314,6 +3395,99 @@ mod tests {
         assert_eq!(changed(&app), before, "the same axes again change nothing");
     }
 
+    /// A transform control's arrows stand in the frame it is added with, and
+    /// in the one it is configured with, as the driver writes them: a frame
+    /// turned a quarter about the driver's Z lays the driver's X arrow along
+    /// its Y. A configure without one keeps it, one that is not a turn
+    /// changes nothing, `null` stands the arrows back in the control's space,
+    /// and the same frame sent again leaves the gizmo unchanged.
+    #[test]
+    fn a_transform_control_s_arrows_stand_in_a_frame_of_their_own() {
+        let (mut app, body) = scene();
+        // A driver's frame that is not the world's, so the frame is turned
+        // into the world rather than taken as written.
+        app.insert_resource(DefaultDriverFrame(DriverFrame::y_up()));
+        robot(&mut app, body);
+        let read =
+            |json: serde_json::Value| -> ControlCommand { serde_json::from_value(json).unwrap() };
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        send(
+            &mut app,
+            read(serde_json::json!({
+                "op": "add",
+                "key": "goal",
+                "control": {
+                    "kind": "transform",
+                    "target": { "kind": "goal", "pose": { "position": [0, 0, 1] } },
+                    "axesFrame": [0, 0, half, half],
+                },
+            })),
+        );
+        let gizmo = only::<TransformGizmo>(&mut app).expect("a transform control");
+        let gizmo_of = |app: &App| app.world().get::<TransformGizmo>(gizmo).unwrap().clone();
+        let x_arrow = |app: &App| {
+            let gizmo = gizmo_of(app);
+            gizmo
+                .axes_frame
+                .map(|frame| frame * gizmo.axes[0].as_vec3())
+        };
+        let driver_y = gizmo_of(&app).axes[1].as_vec3();
+        assert!(x_arrow(&app).unwrap().abs_diff_eq(driver_y, 1e-5));
+
+        let configure = |frame: Option<serde_json::Value>| {
+            let mut json = serde_json::json!({ "op": "configure", "key": "goal", "local": true });
+            if let Some(frame) = frame {
+                json["axesFrame"] = frame;
+            }
+            read(json)
+        };
+        send(&mut app, configure(None));
+        assert!(
+            x_arrow(&app).unwrap().abs_diff_eq(driver_y, 1e-5),
+            "a configure without a frame keeps it"
+        );
+        send(
+            &mut app,
+            configure(Some(serde_json::json!([0, 0, -half, half]))),
+        );
+        assert!(x_arrow(&app).unwrap().abs_diff_eq(-driver_y, 1e-5));
+        send(&mut app, configure(Some(serde_json::json!([0, 0, 0, 0]))));
+        assert!(
+            x_arrow(&app).unwrap().abs_diff_eq(-driver_y, 1e-5),
+            "no turn changes nothing"
+        );
+
+        let changed = |app: &App| {
+            app.world()
+                .entity(gizmo)
+                .get_change_ticks::<TransformGizmo>()
+                .unwrap()
+                .changed
+        };
+        send(
+            &mut app,
+            read(serde_json::json!({
+                "op": "configure", "key": "goal", "axesFrame": [0, 0, -half, half]
+            })),
+        );
+        let before = changed(&app);
+        send(
+            &mut app,
+            read(serde_json::json!({
+                "op": "configure", "key": "goal", "axesFrame": [0, 0, -half, half]
+            })),
+        );
+        assert_eq!(
+            changed(&app),
+            before,
+            "the same frame again changes nothing"
+        );
+
+        send(&mut app, configure(Some(serde_json::Value::Null)));
+        assert_eq!(gizmo_of(&app).axes_frame, None, "null stands them in space");
+        assert_eq!(gizmo_of(&app).space, GizmoSpace::Local);
+    }
+
     /// A control takes the host's colours when added, and changes them, and
     /// a transform control its axes, when configured; a bad colour changes
     /// nothing.
@@ -3344,6 +3518,7 @@ mod tests {
                 face_viewer: None,
                 ring_colors: None,
                 ring_axes: None,
+                axes_frame: None,
             },
         );
         let configured = app.world().get::<TransformGizmo>(gizmo).unwrap();
@@ -3365,6 +3540,7 @@ mod tests {
                 face_viewer: None,
                 ring_colors: None,
                 ring_axes: None,
+                axes_frame: None,
             },
         );
         assert_eq!(
@@ -3373,20 +3549,23 @@ mod tests {
         );
     }
 
-    /// A highlight lights one handle, or every one, until it is turned off;
-    /// on a joint control it shows the control in hand.
+    /// A highlight lights one handle, or every one, at the strength it asks
+    /// for or else fully, until it is turned off; a later one for the same
+    /// handle replaces the strength. On a joint control it draws the control
+    /// that strongly toward its in-hand look.
     #[test]
     fn a_highlight_lights_a_handle_or_the_whole_control() {
         let (mut app, body) = scene();
         robot(&mut app, body);
         let gizmo = add_goal(&mut app, "goal", None);
-        let highlight = |app: &mut App, handle, on| {
+        let highlight = |app: &mut App, handle, on, strength| {
             send(
                 app,
                 ControlCommand::Highlight {
                     key: "goal".into(),
                     handle,
                     on,
+                    strength,
                 },
             );
             app.world()
@@ -3396,14 +3575,36 @@ mod tests {
                 .clone()
         };
         let ring = GizmoHandle::Ring(1);
-        assert_eq!(highlight(&mut app, Some(ring), true), vec![ring]);
-        assert_eq!(highlight(&mut app, Some(ring), true), vec![ring], "once");
-        assert_eq!(highlight(&mut app, Some(ring), false), vec![]);
+        let arrow = GizmoHandle::Arrow(0);
         assert_eq!(
-            highlight(&mut app, None, true).len(),
-            GizmoHandle::ALL.len()
+            highlight(&mut app, Some(ring), true, None),
+            vec![(ring, 1.0)]
         );
-        assert_eq!(highlight(&mut app, None, false), vec![]);
+        assert_eq!(
+            highlight(&mut app, Some(ring), true, None),
+            vec![(ring, 1.0)],
+            "once"
+        );
+        assert_eq!(
+            highlight(&mut app, Some(ring), true, Some(0.4)),
+            vec![(ring, 0.4)],
+            "a new strength replaces the old"
+        );
+        assert_eq!(
+            highlight(&mut app, Some(arrow), true, Some(7.0)),
+            vec![(ring, 0.4), (arrow, 1.0)],
+            "held to 1, beside the ring"
+        );
+        assert_eq!(
+            highlight(&mut app, Some(arrow), true, Some(0.0)),
+            vec![(ring, 0.4)],
+            "none is off"
+        );
+        assert_eq!(highlight(&mut app, Some(ring), false, Some(0.4)), vec![]);
+        let all = highlight(&mut app, None, true, Some(0.25));
+        assert_eq!(all.len(), GizmoHandle::ALL.len());
+        assert!(all.iter().all(|(_, strength)| *strength == 0.25));
+        assert_eq!(highlight(&mut app, None, false, None), vec![]);
 
         send(&mut app, add(TILT, joint_on(ROBOT)));
         send(
@@ -3412,10 +3613,31 @@ mod tests {
                 key: TILT.into(),
                 handle: None,
                 on: true,
+                strength: None,
             },
         );
         let joint = only::<JointGizmo>(&mut app).unwrap();
-        assert!(app.world().get::<JointGizmo>(joint).unwrap().show_in_hand);
+        assert_eq!(app.world().get::<JointGizmo>(joint).unwrap().highlight, 1.0);
+        send(
+            &mut app,
+            ControlCommand::Highlight {
+                key: TILT.into(),
+                handle: None,
+                on: true,
+                strength: Some(0.3),
+            },
+        );
+        assert_eq!(app.world().get::<JointGizmo>(joint).unwrap().highlight, 0.3);
+        send(
+            &mut app,
+            ControlCommand::Highlight {
+                key: TILT.into(),
+                handle: None,
+                on: false,
+                strength: Some(0.3),
+            },
+        );
+        assert_eq!(app.world().get::<JointGizmo>(joint).unwrap().highlight, 0.0);
     }
 
     /// A highlight or a change sent in the frame its control is added applies
@@ -3432,6 +3654,7 @@ mod tests {
                     key: "goal".into(),
                     handle: None,
                     on: true,
+                    strength: None,
                 },
                 ControlCommand::Configure {
                     key: "goal".into(),
@@ -3444,6 +3667,7 @@ mod tests {
                     face_viewer: None,
                     ring_colors: None,
                     ring_axes: None,
+                    axes_frame: None,
                 },
             ],
         );
@@ -3470,6 +3694,7 @@ mod tests {
                 key: "nobody".into(),
                 handle: None,
                 on: true,
+                strength: None,
             },
         );
         send(
@@ -3485,6 +3710,7 @@ mod tests {
                 face_viewer: None,
                 ring_colors: None,
                 ring_axes: None,
+                axes_frame: None,
             },
         );
         send(
@@ -3517,6 +3743,7 @@ mod tests {
                 key: TILT.into(),
                 handle: None,
                 on: true,
+                strength: None,
             },
         );
         assert_eq!(app.world().resource::<ControlCommands>().0.len(), 1);
@@ -3524,7 +3751,7 @@ mod tests {
         send(&mut app, add(TILT, joint_on(ROBOT)));
         app.update();
         let joint = only::<JointGizmo>(&mut app).unwrap();
-        assert!(app.world().get::<JointGizmo>(joint).unwrap().show_in_hand);
+        assert_eq!(app.world().get::<JointGizmo>(joint).unwrap().highlight, 1.0);
     }
 
     fn configure(key: &str, opacity: Option<f32>, interactive: Option<bool>) -> ControlCommand {
@@ -3539,6 +3766,7 @@ mod tests {
             face_viewer: None,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         }
     }
 
@@ -3787,37 +4015,51 @@ mod tests {
         assert_eq!(opacity, 0.25);
     }
 
-    /// A control added to a ghosted instance is hidden from its first frame,
-    /// so an opacity sent the frame after takes hold at once; a gizmo a host
+    /// A ghosted instance's controls show and take the pointer as any
+    /// other's, added on the ghost or ghosted after: the ghost look and
+    /// whether a control shows are the driver's separate choices. Hidden by
+    /// its driver, a ghost's control hides as any other does; a gizmo a host
     /// spawned for itself is left as it is.
     #[test]
-    fn a_control_added_on_a_ghost_is_hidden_and_takes_an_opacity_at_once() {
+    fn a_ghost_s_controls_show_until_their_driver_hides_them() {
+        use crate::ghost::Ghost;
+
         let (mut app, body) = scene();
         robot(&mut app, body);
         app.world_mut().entity_mut(body).insert(Ghost);
+        send(&mut app, add(TILT, joint_on(ROBOT)));
+        let joint = only::<JointGizmo>(&mut app).unwrap();
+        let goal = add_goal(&mut app, "goal", None);
         let camera = camera(app.world_mut());
         let own = app
             .world_mut()
-            .spawn((TransformGizmo::new(body, camera), Visibility::Visible))
+            .spawn((TransformGizmo::new(body, camera), Visibility::Hidden))
             .id();
-        send(&mut app, add(TILT, joint_on(ROBOT)));
-        let joint = only::<JointGizmo>(&mut app).unwrap();
-        assert_eq!(
-            app.world().get::<Visibility>(joint),
-            Some(&Visibility::Hidden),
-            "hidden in the frame it is added"
-        );
-        send(&mut app, configure(TILT, Some(0.25), None));
-        assert_eq!(app.world().get::<JointGizmo>(joint).unwrap().opacity, 0.25);
+        let goal_target = app.world().get::<TransformGizmo>(goal).unwrap().target;
+        app.world_mut().entity_mut(goal_target).insert(Ghost);
+        app.update();
+        for gizmo in [joint, goal] {
+            assert_eq!(
+                app.world().get::<Visibility>(gizmo),
+                Some(&Visibility::Inherited),
+                "a ghost's control shows"
+            );
+        }
+        assert!(app.world().get::<JointGizmo>(joint).unwrap().interactive);
+        assert!(app.world().get::<TransformGizmo>(goal).unwrap().interactive);
         assert_eq!(
             app.world().get::<Visibility>(own),
-            Some(&Visibility::Visible),
+            Some(&Visibility::Hidden),
             "the host's own gizmo is the host's"
         );
 
-        // And shown again once the ghosting goes.
-        app.world_mut().entity_mut(body).remove::<Ghost>();
-        app.update();
+        send(&mut app, show(TILT, false));
+        assert_eq!(
+            app.world().get::<Visibility>(joint),
+            Some(&Visibility::Hidden),
+            "its driver hides it"
+        );
+        send(&mut app, show(TILT, true));
         assert_eq!(
             app.world().get::<Visibility>(joint),
             Some(&Visibility::Inherited)
@@ -3911,21 +4153,6 @@ mod tests {
         assert_eq!(opacity, 0.25);
     }
 
-    /// Hidden by anything but the host, as a ghosted target's controls are, a
-    /// control takes an opacity at once as well.
-    #[test]
-    fn a_control_hidden_by_a_ghosting_takes_an_opacity_at_once() {
-        let (mut app, body) = scene();
-        robot(&mut app, body);
-        let gizmo = add_goal(&mut app, "goal", None);
-        let goal = app.world().get::<TransformGizmo>(gizmo).unwrap().target;
-        app.world_mut().entity_mut(goal).insert(Ghost);
-        app.update();
-        send(&mut app, configure("goal", Some(0.25), None));
-        let opacity = app.world().get::<TransformGizmo>(gizmo).unwrap().opacity;
-        assert_eq!(opacity, 0.25);
-    }
-
     /// An opacity outside 0 to 1 is held to it, rather than reaching the
     /// gizmo's materials as an alpha they cannot draw.
     #[test]
@@ -3992,6 +4219,7 @@ mod tests {
                     face_viewer: false,
                     ring_colors: None,
                     ring_axes: None,
+                    axes_frame: None,
                 },
             ),
         );
@@ -4089,6 +4317,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         send(&mut app, add("head", on("head")));
         send(&mut app, add("none", on("no such element")));
@@ -4125,6 +4354,7 @@ mod tests {
                     face_viewer: false,
                     ring_colors: None,
                     ring_axes: None,
+                    axes_frame: None,
                 },
             ),
         );
@@ -4197,6 +4427,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         let pose = Pose {
             position: [1.0, 2.0, 3.0],
@@ -4289,6 +4520,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         let element = |id: &str| Target::Element {
             instance: "face".into(),
@@ -4432,6 +4664,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         send(&mut app, add("k", whole("face")));
         let old = only::<TransformGizmo>(&mut app).expect("on the face");
@@ -4489,6 +4722,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         let to = Pose {
             position: [5.0, 0.0, 0.0],
@@ -4708,6 +4942,13 @@ mod tests {
             ControlCommand::Highlight {
                 handle: Some(GizmoHandle::Ring(0)),
                 on: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            read(serde_json::json!({ "op": "highlight", "key": "k", "on": true, "strength": 0.5 })),
+            ControlCommand::Highlight {
+                strength: Some(0.5),
                 ..
             }
         ));
@@ -4977,10 +5218,9 @@ mod tests {
         assert!(only::<TransformGizmo>(&mut app).is_some(), "the later add");
     }
 
-    /// A control hidden, by its driver or by a ghosting, is not interactive
-    /// by the end of the frame it is hidden in, so it takes no press after
-    /// it and a drag in hand ends. Shown again, it takes what its driver last
-    /// asked for.
+    /// A control its driver hides is not interactive by the end of the frame
+    /// it is hidden in, so it takes no press after it and a drag in hand
+    /// ends. Shown again, it takes what its driver last asked for.
     #[test]
     fn a_hidden_control_takes_no_input_and_keeps_what_its_driver_asked() {
         let (mut app, body) = scene();
@@ -5003,14 +5243,6 @@ mod tests {
         send(&mut app, show("goal", true));
         assert!(!interactive(&app), "inert as its driver last asked");
         send(&mut app, configure("goal", None, Some(true)));
-        assert!(interactive(&app));
-
-        let target = app.world().get::<TransformGizmo>(gizmo).unwrap().target;
-        app.world_mut().entity_mut(target).insert(Ghost);
-        app.update();
-        assert!(!interactive(&app), "a ghost's control takes nothing");
-        app.world_mut().entity_mut(target).remove::<Ghost>();
-        app.update();
         assert!(interactive(&app));
     }
 
@@ -5039,6 +5271,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         queue(
             &mut app,
@@ -5332,6 +5565,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         let mut app = bare();
         app.world_mut().spawn(ControlCamera);
@@ -5405,6 +5639,7 @@ mod tests {
                     face_viewer: false,
                     ring_colors: None,
                     ring_axes: None,
+                    axes_frame: None,
                 },
             ),
         );

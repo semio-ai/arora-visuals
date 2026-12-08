@@ -40,8 +40,10 @@
 //! **A ghost casts no shadow.** It is the trace of where something is, not a
 //! second solid object standing in the light.
 //!
-//! What else changes on a ghosted instance — Studio hides its joint controls,
-//! for instance — is the host's to decide.
+//! **Ghosting changes how an instance looks, and nothing else.** Whether its
+//! controls show, and whether they take the pointer, is the host's to decide
+//! on its own: a ghost's controls show and work as any other instance's
+//! until the host hides them.
 
 use std::collections::HashMap;
 
