@@ -472,16 +472,33 @@ pub enum ControlCommand {
         #[serde(default, rename = "faceViewer")]
         face_viewer: Option<bool>,
     },
-    /// Draws a control as the one under the pointer is drawn, or stops: a
-    /// host pointing at it from elsewhere. `handle` names one handle of a
-    /// transform control, in the form the overlay gives it; the whole control
-    /// when absent.
+    /// Draws a control toward the look of the one under the pointer, or
+    /// stops: a host pointing at it from elsewhere. `handle` names one handle
+    /// of a transform control, in the form the overlay gives it; the whole
+    /// control when absent. `strength`, from 0 to 1, is how far toward that
+    /// look it is drawn while `on`: all the way when absent, which is the
+    /// look of the one under the pointer. A highlight sent again replaces
+    /// the strength the last one gave the same handle, or the whole control.
     Highlight {
         key: String,
         #[serde(default)]
         handle: Option<GizmoHandle>,
         on: bool,
+        #[serde(default)]
+        strength: Option<f32>,
     },
+}
+
+/// How strongly a highlight command draws its control or handle: the
+/// strength it asks for, held between 0 and 1, all the way when it asks for
+/// none, and not at all when it is off. A strength that is not a number is
+/// none.
+fn highlight_level(on: bool, strength: Option<f32>) -> f32 {
+    match strength.unwrap_or(1.0) {
+        _ if !on => 0.0,
+        strength if strength.is_nan() => 0.0,
+        strength => strength.clamp(0.0, 1.0),
+    }
 }
 
 impl ControlCommand {
@@ -1916,7 +1933,12 @@ fn carry_out(
                     }
                 }
             }
-            ControlCommand::Highlight { key, handle, on } => {
+            ControlCommand::Highlight {
+                key,
+                handle,
+                on,
+                strength,
+            } => {
                 // Waits for a control added in this pass, as a configure does.
                 let gizmo = controls.0.get(&key).map(|placed| placed.gizmo);
                 let spawned = gizmo.is_some_and(|gizmo| {
@@ -1932,7 +1954,12 @@ fn carry_out(
                             &mut waiting,
                             &mut holds,
                             if placed { Hold::All } else { Hold::ForAdd },
-                            ControlCommand::Highlight { key, handle, on },
+                            ControlCommand::Highlight {
+                                key,
+                                handle,
+                                on,
+                                strength,
+                            },
                         );
                     } else {
                         log::debug!("no control {key:?} to highlight");
@@ -1940,19 +1967,23 @@ fn carry_out(
                     continue;
                 };
                 again = true;
+                let strength = highlight_level(on, strength);
                 if let Ok(mut gizmo) = transform_gizmos.get_mut(gizmo) {
-                    match (handle, on) {
-                        (Some(handle), true) => {
-                            if !gizmo.highlight.contains(&handle) {
-                                gizmo.highlight.push(handle);
+                    match handle {
+                        Some(handle) => {
+                            gizmo.highlight.retain(|(listed, _)| *listed != handle);
+                            if strength > 0.0 {
+                                gizmo.highlight.push((handle, strength));
                             }
                         }
-                        (Some(handle), false) => gizmo.highlight.retain(|h| *h != handle),
-                        (None, true) => gizmo.highlight = GizmoHandle::ALL.to_vec(),
-                        (None, false) => gizmo.highlight.clear(),
+                        None if strength > 0.0 => {
+                            gizmo.highlight =
+                                GizmoHandle::ALL.map(|handle| (handle, strength)).to_vec();
+                        }
+                        None => gizmo.highlight.clear(),
                     }
                 } else if let Ok(mut gizmo) = joint_gizmos.get_mut(gizmo) {
-                    gizmo.show_in_hand = on;
+                    gizmo.highlight = strength;
                 }
             }
         }
@@ -3373,20 +3404,23 @@ mod tests {
         );
     }
 
-    /// A highlight lights one handle, or every one, until it is turned off;
-    /// on a joint control it shows the control in hand.
+    /// A highlight lights one handle, or every one, at the strength it asks
+    /// for or else fully, until it is turned off; a later one for the same
+    /// handle replaces the strength. On a joint control it draws the control
+    /// that strongly toward its in-hand look.
     #[test]
     fn a_highlight_lights_a_handle_or_the_whole_control() {
         let (mut app, body) = scene();
         robot(&mut app, body);
         let gizmo = add_goal(&mut app, "goal", None);
-        let highlight = |app: &mut App, handle, on| {
+        let highlight = |app: &mut App, handle, on, strength| {
             send(
                 app,
                 ControlCommand::Highlight {
                     key: "goal".into(),
                     handle,
                     on,
+                    strength,
                 },
             );
             app.world()
@@ -3396,14 +3430,36 @@ mod tests {
                 .clone()
         };
         let ring = GizmoHandle::Ring(1);
-        assert_eq!(highlight(&mut app, Some(ring), true), vec![ring]);
-        assert_eq!(highlight(&mut app, Some(ring), true), vec![ring], "once");
-        assert_eq!(highlight(&mut app, Some(ring), false), vec![]);
+        let arrow = GizmoHandle::Arrow(0);
         assert_eq!(
-            highlight(&mut app, None, true).len(),
-            GizmoHandle::ALL.len()
+            highlight(&mut app, Some(ring), true, None),
+            vec![(ring, 1.0)]
         );
-        assert_eq!(highlight(&mut app, None, false), vec![]);
+        assert_eq!(
+            highlight(&mut app, Some(ring), true, None),
+            vec![(ring, 1.0)],
+            "once"
+        );
+        assert_eq!(
+            highlight(&mut app, Some(ring), true, Some(0.4)),
+            vec![(ring, 0.4)],
+            "a new strength replaces the old"
+        );
+        assert_eq!(
+            highlight(&mut app, Some(arrow), true, Some(7.0)),
+            vec![(ring, 0.4), (arrow, 1.0)],
+            "held to 1, beside the ring"
+        );
+        assert_eq!(
+            highlight(&mut app, Some(arrow), true, Some(0.0)),
+            vec![(ring, 0.4)],
+            "none is off"
+        );
+        assert_eq!(highlight(&mut app, Some(ring), false, Some(0.4)), vec![]);
+        let all = highlight(&mut app, None, true, Some(0.25));
+        assert_eq!(all.len(), GizmoHandle::ALL.len());
+        assert!(all.iter().all(|(_, strength)| *strength == 0.25));
+        assert_eq!(highlight(&mut app, None, false, None), vec![]);
 
         send(&mut app, add(TILT, joint_on(ROBOT)));
         send(
@@ -3412,10 +3468,31 @@ mod tests {
                 key: TILT.into(),
                 handle: None,
                 on: true,
+                strength: None,
             },
         );
         let joint = only::<JointGizmo>(&mut app).unwrap();
-        assert!(app.world().get::<JointGizmo>(joint).unwrap().show_in_hand);
+        assert_eq!(app.world().get::<JointGizmo>(joint).unwrap().highlight, 1.0);
+        send(
+            &mut app,
+            ControlCommand::Highlight {
+                key: TILT.into(),
+                handle: None,
+                on: true,
+                strength: Some(0.3),
+            },
+        );
+        assert_eq!(app.world().get::<JointGizmo>(joint).unwrap().highlight, 0.3);
+        send(
+            &mut app,
+            ControlCommand::Highlight {
+                key: TILT.into(),
+                handle: None,
+                on: false,
+                strength: Some(0.3),
+            },
+        );
+        assert_eq!(app.world().get::<JointGizmo>(joint).unwrap().highlight, 0.0);
     }
 
     /// A highlight or a change sent in the frame its control is added applies
@@ -3432,6 +3509,7 @@ mod tests {
                     key: "goal".into(),
                     handle: None,
                     on: true,
+                    strength: None,
                 },
                 ControlCommand::Configure {
                     key: "goal".into(),
@@ -3470,6 +3548,7 @@ mod tests {
                 key: "nobody".into(),
                 handle: None,
                 on: true,
+                strength: None,
             },
         );
         send(
@@ -3517,6 +3596,7 @@ mod tests {
                 key: TILT.into(),
                 handle: None,
                 on: true,
+                strength: None,
             },
         );
         assert_eq!(app.world().resource::<ControlCommands>().0.len(), 1);
@@ -3524,7 +3604,7 @@ mod tests {
         send(&mut app, add(TILT, joint_on(ROBOT)));
         app.update();
         let joint = only::<JointGizmo>(&mut app).unwrap();
-        assert!(app.world().get::<JointGizmo>(joint).unwrap().show_in_hand);
+        assert_eq!(app.world().get::<JointGizmo>(joint).unwrap().highlight, 1.0);
     }
 
     fn configure(key: &str, opacity: Option<f32>, interactive: Option<bool>) -> ControlCommand {
@@ -4708,6 +4788,13 @@ mod tests {
             ControlCommand::Highlight {
                 handle: Some(GizmoHandle::Ring(0)),
                 on: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            read(serde_json::json!({ "op": "highlight", "key": "k", "on": true, "strength": 0.5 })),
+            ControlCommand::Highlight {
+                strength: Some(0.5),
                 ..
             }
         ));

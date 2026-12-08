@@ -220,11 +220,17 @@ pub struct TransformGizmo {
     /// string the host chooses — the blackboard key the gizmo writes through,
     /// say — since this crate reads nothing into it.
     pub key: String,
-    /// Handles drawn as the one under the pointer is, whatever the pointer
-    /// does: a host pointing at this gizmo from elsewhere, such as the row
-    /// for it in a list beside the view. It takes nothing from the pointer,
-    /// so hovering and dragging work as ever.
-    pub highlight: Vec<GizmoHandle>,
+    /// Handles drawn toward the look of the one under the pointer, whatever
+    /// the pointer does, each by a strength from 0 to 1: a host pointing at
+    /// this gizmo from elsewhere, such as the row for it in a list beside the
+    /// view, or showing which handles a choice concerns more and less. At 1
+    /// a handle is drawn exactly as the one under the pointer is; below 1 its
+    /// colour and opacity go that share of the way toward that look, and it
+    /// keeps its resting shape. A handle listed more than once takes its
+    /// strongest ([`highlighted`](Self::highlighted)). It takes nothing from
+    /// the pointer, so hovering and dragging work as ever, and the handle
+    /// the pointer has is drawn in hand whatever its strength here.
+    pub highlight: Vec<(GizmoHandle, f32)>,
     /// How opaque the whole gizmo draws, from 0 to 1, over each handle's own
     /// look and its colour's alpha, its drag guides included. A host fades a
     /// control with it. It is how the gizmo looks only: a faded gizmo, even
@@ -243,6 +249,16 @@ pub struct TransformGizmo {
 }
 
 impl TransformGizmo {
+    /// How strongly the host highlights `handle`, from 0 to 1: the strongest
+    /// [`highlight`](Self::highlight) lists for it, 0 if none does.
+    pub fn highlighted(&self, handle: GizmoHandle) -> f32 {
+        self.highlight
+            .iter()
+            .filter(|(listed, _)| *listed == handle)
+            .map(|(_, strength)| strength.clamp(0.0, 1.0))
+            .fold(0.0, f32::max)
+    }
+
     /// The colour `handle` is drawn in: a ring's own where the gizmo gives
     /// rings colours of their own, otherwise its axis's.
     pub fn handle_colour(&self, handle: GizmoHandle) -> Color {
@@ -642,8 +658,9 @@ impl Part {
             stem: false,
             meshes: Default::default(),
             materials: Default::default(),
-            alphas: [1.0; 2],
+            colours: [Vec4::ONE; 2],
             faded: 1.0,
+            strength: 0.0,
             hot: false,
         }
     }
@@ -661,12 +678,15 @@ pub(crate) struct Part {
     stem: bool,
     meshes: [Handle<Mesh>; 2],
     materials: [Handle<HandleMaterial>; 2],
-    /// Each look's alpha before the gizmo's opacity: its handle's own, times
-    /// its colour's.
-    alphas: [f32; 2],
+    /// Each look's colour, linear, with its alpha before the gizmo's
+    /// opacity: its handle's own, times its colour's.
+    colours: [Vec4; 2],
     /// The gizmo opacity its materials were last given.
     faded: f32,
-    /// Which look it shows now.
+    /// The strength its resting look was last drawn toward the in-hand one
+    /// by ([`highlight_strength`]).
+    strength: f32,
+    /// Which look's shape it shows now.
     hot: bool,
 }
 
@@ -878,15 +898,28 @@ pub(crate) fn keeps_press(
     pointer.owns_button() || hosts_press(button, pointer, under).is_some()
 }
 
-/// Whether a part looks as the one in hand does: its handle is the one the
-/// pointer has, or one the host highlights.
-fn looks_hot(
+/// How far a handle is drawn toward the in-hand look, from 0 to 1: all the
+/// way if it is the one the pointer has, otherwise as far as the host
+/// highlights it.
+fn highlight_strength(
     hot: Option<(Entity, GizmoHandle)>,
     entity: Entity,
     gizmo: &TransformGizmo,
     handle: GizmoHandle,
-) -> bool {
-    hot == Some((entity, handle)) || gizmo.highlight.contains(&handle)
+) -> f32 {
+    if hot == Some((entity, handle)) {
+        1.0
+    } else {
+        gizmo.highlighted(handle)
+    }
+}
+
+/// The colour a look's material draws in: `colours` from rest to in hand,
+/// `strength` of the way from the first to the second, its alpha faded by the
+/// gizmo's `opacity`.
+fn drawn_colour(colours: [Vec4; 2], strength: f32, opacity: f32) -> Vec4 {
+    let colour = colours[0].lerp(colours[1], strength);
+    colour.with_w(colour.w * opacity)
 }
 
 /// Reports a press that is the host's ([`hosts_press`]) as a [`GizmoPress`].
@@ -917,12 +950,12 @@ fn report_other_press(
 /// and materials, and whether it is a scale ball's stem.
 type Piece = (GizmoHandle, Vec3, [Handle<Mesh>; 2], Look, bool);
 
-/// A piece's two looks: its materials, and the alpha each has before the
-/// gizmo's opacity.
+/// A piece's two looks: its materials, and the colour each has, linear,
+/// with its alpha before the gizmo's opacity.
 #[derive(Clone)]
 struct Look {
     materials: [Handle<HandleMaterial>; 2],
-    alphas: [f32; 2],
+    colours: [Vec4; 2],
 }
 
 /// Builds the parts of each gizmo that is new or whose look has changed.
@@ -950,22 +983,23 @@ fn build_parts(
         commands.entity(entity).insert((wanted, Facing(Vec3::ONE)));
 
         let mut material = |colour: Color, opacity: [f32; 2]| {
-            let alphas = opacity.map(|alpha| alpha * colour.alpha());
+            let colours = [0, 1].map(|hot| {
+                let base = if hot == 1 {
+                    colour.mix(&Color::WHITE, LIGHTEN)
+                } else {
+                    colour
+                };
+                LinearRgba::from(base.with_alpha(opacity[hot] * colour.alpha())).to_vec4()
+            });
             Look {
-                materials: [0, 1].map(|hot| {
-                    let base = if hot == 1 {
-                        colour.mix(&Color::WHITE, LIGHTEN)
-                    } else {
-                        colour
-                    };
+                materials: colours.map(|colour| {
                     materials.add(HandleMaterial {
                         handle: HandleUniform {
-                            colour: LinearRgba::from(base.with_alpha(alphas[hot] * gizmo.opacity))
-                                .to_vec4(),
+                            colour: drawn_colour([colour; 2], 0.0, gizmo.opacity),
                         },
                     })
                 }),
-                alphas,
+                colours,
             }
         };
         let mut pieces: Vec<Piece> = Vec::new();
@@ -1059,8 +1093,9 @@ fn build_parts(
                         stem,
                         meshes: meshes.clone(),
                         materials: materials.clone(),
-                        alphas: look.alphas,
+                        colours: look.colours,
                         faded: gizmo_opacity,
+                        strength: 0.0,
                         hot: false,
                     },
                     GizmoPart,
@@ -2303,15 +2338,21 @@ fn place_parts(
             } else {
                 Visibility::Hidden
             });
-            if part.faded != gizmo.opacity {
+            // A handle at full strength takes the in-hand look whole, its
+            // shape included; below it, the resting look's colour goes that
+            // share of the way toward the in-hand one.
+            let strength = highlight_strength(hot, entity, gizmo, part.handle);
+            if part.faded != gizmo.opacity || part.strength != strength {
                 part.faded = gizmo.opacity;
-                for (material, alpha) in part.materials.iter().zip(part.alphas) {
+                part.strength = strength;
+                for (look, material) in part.materials.iter().enumerate() {
+                    let toward = if look == 0 { strength } else { 1.0 };
                     if let Some(mut material) = handle_materials.get_mut(material) {
-                        material.handle.colour.w = alpha * gizmo.opacity;
+                        material.handle.colour = drawn_colour(part.colours, toward, gizmo.opacity);
                     }
                 }
             }
-            let is_hot = looks_hot(hot, entity, gizmo, part.handle);
+            let is_hot = strength >= 1.0;
             if part.hot != is_hot {
                 part.hot = is_hot;
                 let look = usize::from(is_hot);
@@ -3461,28 +3502,105 @@ mod tests {
         assert!(!draws_to(Some(&image), Some(primary), &window(primary)));
     }
 
-    /// A highlighted handle looks hot without the pointer; the others, and
-    /// another gizmo's, look as the pointer leaves them.
+    /// A highlighted handle is drawn as strongly as it is highlighted without
+    /// the pointer, its strongest listing winning and a strength past 1 or
+    /// below 0 held to them; the others, and another gizmo's, look as the
+    /// pointer leaves them. The handle the pointer has is in hand whatever
+    /// its highlight.
     #[test]
-    fn a_highlighted_handle_looks_hot() {
+    fn a_highlighted_handle_is_drawn_as_strongly_as_it_is_highlighted() {
         let [one, other] = [1, 2].map(|i| Entity::from_raw_u32(i).unwrap());
         let mut gizmo = TransformGizmo::new(one, one);
-        assert!(!looks_hot(None, one, &gizmo, GizmoHandle::Ring(1)));
-        gizmo.highlight = vec![GizmoHandle::Ring(1)];
-        assert!(looks_hot(None, one, &gizmo, GizmoHandle::Ring(1)));
-        assert!(!looks_hot(None, one, &gizmo, GizmoHandle::Arrow(1)));
-        assert!(looks_hot(
-            Some((one, GizmoHandle::Arrow(1))),
-            one,
-            &gizmo,
-            GizmoHandle::Arrow(1)
-        ));
-        assert!(!looks_hot(
-            Some((other, GizmoHandle::Arrow(1))),
-            one,
-            &TransformGizmo::new(one, one),
-            GizmoHandle::Arrow(1)
-        ));
+        let strength =
+            |hot, gizmo: &TransformGizmo, handle| highlight_strength(hot, one, gizmo, handle);
+        assert_eq!(strength(None, &gizmo, GizmoHandle::Ring(1)), 0.0);
+        gizmo.highlight = vec![
+            (GizmoHandle::Ring(1), 0.5),
+            (GizmoHandle::Ring(1), 0.25),
+            (GizmoHandle::Ball(0), 3.0),
+            (GizmoHandle::Plane(2), -1.0),
+        ];
+        assert_eq!(strength(None, &gizmo, GizmoHandle::Ring(1)), 0.5);
+        assert_eq!(strength(None, &gizmo, GizmoHandle::Ball(0)), 1.0);
+        assert_eq!(strength(None, &gizmo, GizmoHandle::Plane(2)), 0.0);
+        assert_eq!(strength(None, &gizmo, GizmoHandle::Arrow(1)), 0.0);
+        assert_eq!(
+            strength(
+                Some((one, GizmoHandle::Ring(1))),
+                &gizmo,
+                GizmoHandle::Ring(1)
+            ),
+            1.0
+        );
+        assert_eq!(
+            strength(
+                Some((other, GizmoHandle::Arrow(1))),
+                &TransformGizmo::new(one, one),
+                GizmoHandle::Arrow(1)
+            ),
+            0.0
+        );
+    }
+
+    /// A look's colour goes the strength's share of the way from rest to in
+    /// hand, and the gizmo's opacity fades only its alpha.
+    #[test]
+    fn a_partial_highlight_draws_part_way_to_the_in_hand_look() {
+        let colours = [Vec4::new(1.0, 0.0, 0.0, 0.5), Vec4::new(1.0, 1.0, 1.0, 1.0)];
+        assert_eq!(drawn_colour(colours, 0.0, 1.0), colours[0]);
+        assert_eq!(drawn_colour(colours, 1.0, 1.0), colours[1]);
+        assert_eq!(
+            drawn_colour(colours, 0.5, 0.5),
+            Vec4::new(1.0, 0.5, 0.5, 0.375)
+        );
+    }
+
+    /// A handle drawn at part strength keeps its resting shape with its
+    /// colour part way to the in-hand look; at full strength it takes the
+    /// in-hand shape and colour; and back at none, its resting colour.
+    #[test]
+    fn a_partly_highlighted_handle_keeps_its_shape_and_shifts_its_colour() {
+        let mut gizmo = TransformGizmo::new(Entity::PLACEHOLDER, Entity::PLACEHOLDER);
+        gizmo.only = Some(TransformMode::Translate);
+        let (mut app, _, gizmo) = drawing(gizmo);
+        let arrow = |app: &mut App| {
+            let world = app.world_mut();
+            let mut parts = world.query::<(&Part, &Mesh3d, &MeshMaterial3d<HandleMaterial>)>();
+            let (part, mesh, material) = parts
+                .iter(world)
+                .find(|(part, ..)| part.handle == GizmoHandle::Arrow(0))
+                .unwrap();
+            let shape = usize::from(mesh.0 == part.meshes[1]);
+            let colour = world
+                .resource::<Assets<HandleMaterial>>()
+                .get(&material.0)
+                .unwrap()
+                .handle
+                .colour;
+            (shape, colour, part.colours)
+        };
+        let highlight = |app: &mut App, strength: f32| {
+            app.world_mut()
+                .get_mut::<TransformGizmo>(gizmo)
+                .unwrap()
+                .highlight = vec![(GizmoHandle::Arrow(0), strength)];
+            app.update();
+        };
+        let (shape, colour, colours) = arrow(&mut app);
+        assert_eq!((shape, colour), (0, colours[0]));
+        highlight(&mut app, 0.5);
+        let (shape, colour, colours) = arrow(&mut app);
+        assert_eq!(shape, 0, "at part strength, the resting shape");
+        assert!(
+            colour.abs_diff_eq(colours[0].lerp(colours[1], 0.5), 1e-6),
+            "{colour} {colours:?}"
+        );
+        highlight(&mut app, 1.0);
+        let (shape, colour, colours) = arrow(&mut app);
+        assert_eq!((shape, colour), (1, colours[1]), "at full, in hand");
+        highlight(&mut app, 0.0);
+        let (shape, colour, colours) = arrow(&mut app);
+        assert_eq!((shape, colour), (0, colours[0]), "and back");
     }
 
     /// A handle reads back from the JSON it is written as, so a host can name
