@@ -821,9 +821,14 @@ fn place_parts(
             }
         };
         // Wholly in hand, wholly at rest, or at rest with the in-hand look
-        // drawn over it as strongly as the host highlights the gizmo.
+        // drawn over it as strongly as the host highlights the gizmo. A
+        // highlight that is not a number is none: carried into the range's
+        // alpha it would never equal itself, and re-upload the range every
+        // frame.
         let strength = if hot == Some(entity) || gizmo.show_in_hand {
             1.0
+        } else if gizmo.highlight.is_nan() {
+            0.0
         } else {
             gizmo.highlight.clamp(0.0, 1.0)
         };
@@ -849,7 +854,6 @@ fn place_parts(
             }
             at.set_if_neq(placed);
             part_global.set_if_neq(GlobalTransform::from(placed));
-            // Not `> 0.0` alone: a NaN strength shows no in-hand look.
             let shown = if part.hot { strength > 0.0 } else { !in_hand };
             let wanted = if shown {
                 Visibility::Inherited
@@ -1045,6 +1049,18 @@ mod tests {
         assert!(!resting, "fully, in hand alone");
         assert!((in_hand.unwrap() - 0.8).abs() < 1e-6, "{in_hand:?}");
         assert_eq!(drawn(&mut app, f32::NAN), (true, None));
+        // Taken as none, not carried into the range, where an alpha that is
+        // not a number would never read as up to date.
+        let world = app.world_mut();
+        let alphas: Vec<f32> = world
+            .resource::<Assets<RingRangeMaterial>>()
+            .iter()
+            .map(|(_, material)| material.range.colour.w)
+            .collect();
+        assert!(
+            !alphas.is_empty() && alphas.iter().all(|alpha| *alpha == 0.0),
+            "{alphas:?}"
+        );
         assert_eq!(drawn(&mut app, 0.0), (true, None), "and back");
     }
 
