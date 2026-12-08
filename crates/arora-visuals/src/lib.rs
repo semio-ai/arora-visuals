@@ -76,6 +76,8 @@ pub mod control;
 pub mod drawn;
 pub mod euler;
 #[cfg(feature = "view")]
+mod fingers;
+#[cfg(feature = "view")]
 pub mod ghost;
 pub mod hold;
 #[cfg(feature = "view")]

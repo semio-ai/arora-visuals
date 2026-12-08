@@ -44,6 +44,11 @@
 //! plane that handle moves in, so the handle stays under the pointer whatever
 //! the camera does.
 //!
+//! **A finger takes a handle as the left button does.** The pointer is the
+//! mouse, or on a touch screen a lone finger landing on the scene; a finger
+//! landing while another is down is the view's, for a turn or a pinch. A
+//! drag follows the pointer that took it until that pointer lets go.
+//!
 //! **A scale ball stands on a stem when the arrows are not showing.** With
 //! moving offered and shown, a ball sits beyond its arrow's head; without
 //! it, a ball would float apart from the centre it scales about, so a plain
@@ -73,7 +78,8 @@ use bevy::light::{NotShadowCaster, NotShadowReceiver};
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{Material, MaterialPipeline, MaterialPipelineKey, MaterialPlugin};
 use bevy::picking::events::PointerPress;
-use bevy::picking::pointer::PointerButton;
+use bevy::picking::pointer::{Location, PointerButton, PointerId};
+use bevy::platform::collections::HashSet;
 use bevy::prelude::*;
 use bevy::render::render_resource::{
     AsBindGroup, CompareFunction, RenderPipelineDescriptor, ShaderType,
@@ -82,6 +88,7 @@ use bevy::render::render_resource::{
 use bevy::shader::ShaderRef;
 
 use crate::axis_line::{AxisLine, AxisLinePlugin, AxisLineSystems, LineStyle};
+use crate::fingers::Fingers;
 use crate::joint_gizmo::{
     distance as joint_distance, dragged, reach as joint_reach, take, value_of, JointDrag,
     JointGizmo, JointHeld, JointReach, Rest,
@@ -503,10 +510,11 @@ impl GizmoPointer {
         self.hovered.is_some() || self.owns_button()
     }
 
-    /// Whether the left button now down is a gizmo's: it took a handle, and
-    /// the drag is in hand or was ended by its gizmo going inert, being
-    /// hidden or being taken away. Until it comes up, its release is not a
-    /// click and no gesture of the view's starts from it.
+    /// Whether the press now down — the left button, or a finger — is a
+    /// gizmo's: it took a handle, and the drag is in hand or was ended by its
+    /// gizmo going inert, being hidden or being taken away. Until it lets go,
+    /// its release is not a click and no gesture of the view's starts from
+    /// it.
     pub fn owns_button(&self) -> bool {
         self.dragging.is_some() || self.ended.is_some()
     }
@@ -1592,9 +1600,121 @@ pub(crate) fn current_global(
     }
 }
 
+/// The pointer the gizmos follow this frame, and what it is doing
+/// ([`Pointers::aim`]).
+struct Aim {
+    /// Which pointer it is: the mouse, or a finger.
+    pointer: PointerId,
+    /// The window it is in and where in that window, in logical pixels; none
+    /// for a mouse outside every window, or a finger lifted.
+    at: Option<(bevy::camera::NormalizedRenderTarget, Vec2)>,
+    /// Whether its press is down: the left button, or the finger.
+    down: bool,
+    /// Whether that press began this frame.
+    just_down: bool,
+    /// Whether a press is down for something other than the gizmos — another
+    /// button, a finger that landed before this frame, a second finger — so a
+    /// handle passing under the pointer is neither hovered nor taken.
+    busy: bool,
+}
+
+/// The mouse and the fingers, as the gizmos follow them ([`Pointers::aim`]).
+#[derive(bevy::ecs::system::SystemParam)]
+struct Pointers<'w, 's> {
+    windows: Query<'w, 's, (Entity, &'static Window)>,
+    primary: Query<'w, 's, Entity, With<bevy::window::PrimaryWindow>>,
+    buttons: Res<'w, ButtonInput<MouseButton>>,
+    fingers: Fingers<'w, 's>,
+    /// The pointer whose press a gizmo owns ([`GizmoPointer::owns_button`]).
+    owner: Local<'s, Option<PointerId>>,
+    /// The fingers that were down last frame, so a finger seen for the first
+    /// time is told from one already down.
+    before: Local<'s, HashSet<PointerId>>,
+}
+
+impl Pointers<'_, '_> {
+    /// The window "the primary window" means.
+    fn primary(&self) -> Option<Entity> {
+        self.primary.iter().next()
+    }
+
+    /// The pointer the gizmos follow this frame, given whether a gizmo still
+    /// owns a press.
+    ///
+    /// The pointer whose press a gizmo owns is followed until that press lets
+    /// go, the mouse's left button or a finger alike, so a drag is never
+    /// handed from one to the other. Otherwise the mouse is followed while
+    /// any of its buttons is down, and a finger while one is: a lone finger
+    /// that lands this frame presses as the left button does, and any other
+    /// finger down is a press for something else — the view's turn, or a
+    /// pinch. With neither down, the mouse is followed, for what it hovers.
+    fn aim(&mut self, owns_button: bool) -> Aim {
+        if !owns_button {
+            *self.owner = None;
+        }
+        let down: Vec<(PointerId, Location)> = self
+            .fingers
+            .all_down()
+            .map(|(id, at)| (id, at.clone()))
+            .collect();
+        let landed = down
+            .iter()
+            .filter(|(id, _)| !self.before.contains(id))
+            .count();
+        *self.before = down.iter().map(|(id, _)| *id).collect();
+        let buttons = &self.buttons;
+        let primary = self.primary();
+        let mouse = || {
+            let at = self.windows.iter().find_map(|(entity, window)| {
+                let cursor = window.cursor_position()?;
+                let window = bevy::window::WindowRef::Entity(entity).normalize(primary)?;
+                Some((bevy::camera::NormalizedRenderTarget::Window(window), cursor))
+            });
+            Aim {
+                pointer: PointerId::Mouse,
+                at,
+                down: buttons.pressed(MouseButton::Left),
+                just_down: buttons.just_pressed(MouseButton::Left),
+                busy: buttons.get_pressed().next().is_some()
+                    && !buttons.just_pressed(MouseButton::Left),
+            }
+        };
+        let finger = |(id, at): &(PointerId, Location), just_down: bool| Aim {
+            pointer: *id,
+            at: Some((at.target.clone(), at.position)),
+            down: true,
+            just_down,
+            busy: !just_down,
+        };
+        match *self.owner {
+            Some(owner) if owner.is_touch() => match down.iter().find(|(id, _)| *id == owner) {
+                Some(held) => Aim {
+                    busy: false,
+                    ..finger(held, false)
+                },
+                None => Aim {
+                    pointer: owner,
+                    at: None,
+                    down: false,
+                    just_down: false,
+                    busy: false,
+                },
+            },
+            Some(_) => mouse(),
+            None if buttons.get_pressed().next().is_some() => mouse(),
+            None => match down.as_slice() {
+                [] => mouse(),
+                [lone] => finger(lone, landed == 1),
+                [first, ..] => finger(first, false),
+            },
+        }
+    }
+}
+
 /// Finds the handle under the pointer, and takes, drags and lets go of
-/// handles with the left button — for transform and joint gizmos alike, so
-/// whichever handle of either is nearest the pointer is the one taken.
+/// handles with the left button or a finger ([`Pointers::aim`]) — for
+/// transform and joint gizmos alike, so whichever handle of either is nearest
+/// the pointer is the one taken.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn drive(
     mut commands: Commands,
@@ -1609,10 +1729,8 @@ fn drive(
     globals: Query<&GlobalTransform>,
     mut locals: Query<&mut Transform>,
     parents: Query<&ChildOf>,
-    windows: Query<(Entity, &Window)>,
     targets: Query<&bevy::camera::RenderTarget>,
-    primary: Query<Entity, With<bevy::window::PrimaryWindow>>,
-    buttons: Res<ButtonInput<MouseButton>>,
+    mut pointers: Pointers,
     mut pointer: ResMut<GizmoPointer>,
     mut drags: ResMut<GizmoDrags>,
     mut pressed_scene: ResMut<PressedScene>,
@@ -1621,17 +1739,13 @@ fn drive(
 ) {
     // Taken every frame, so a press noted and not acted on cannot linger.
     let on_scene = std::mem::take(&mut pressed_scene.0);
-    let (window, cursor) = windows
-        .iter()
-        .find_map(|(entity, window)| window.cursor_position().map(|cursor| (entity, cursor)))
-        .unzip();
-    // Only a gizmo seen in the window the cursor is in can be under it: one
+    let primary = pointers.primary();
+    let aim = pointers.aim(pointer.owns_button());
+    let cursor = aim.at.as_ref().map(|(_, at)| *at);
+    // Only a gizmo seen in the window the pointer is in can be under it: one
     // seen through a camera drawing into an image — a screen's texture — is
     // nowhere on that window, whatever its handles project to.
-    let primary = primary.iter().next();
-    let in_window = window
-        .and_then(|window| bevy::window::WindowRef::Entity(window).normalize(primary))
-        .map(bevy::camera::NormalizedRenderTarget::Window);
+    let in_window = aim.at.as_ref().map(|(window, _)| window.clone());
     let seen = |camera: Entity| {
         in_window
             .as_ref()
@@ -1650,7 +1764,7 @@ fn drive(
             .copied()
             .unwrap_or(GlobalTransform::IDENTITY)
     };
-    let button_up = !buttons.pressed(MouseButton::Left);
+    let button_up = !aim.down;
     if button_up {
         pointer.ended = None;
     }
@@ -1837,12 +1951,12 @@ fn drive(
     // At a stationary press, keep the handle the host displayed as hovered,
     // if the fresh hit search still finds it reachable. Moving the pointer
     // always arbitrates anew, including moves between two frames.
-    let preferred = (buttons.just_pressed(MouseButton::Left) && hover_position.0 == cursor)
+    let preferred = (aim.just_down && hover_position.0 == cursor)
         .then_some(pointer.hovered)
         .flatten();
     hover_position.0 = cursor;
     pointer.hovered = None;
-    if buttons.get_pressed().next().is_some() && !buttons.just_pressed(MouseButton::Left) {
+    if aim.busy {
         return;
     }
     let Some(cursor) = cursor else {
@@ -1862,9 +1976,10 @@ fn drive(
     let hovered = candidate.grip();
     pointer.hovered = Some(hovered);
 
-    if !buttons.just_pressed(MouseButton::Left) || !on_scene {
+    if !aim.just_down || !on_scene {
         return;
     }
+    *pointers.owner = Some(aim.pointer);
     match candidate {
         Candidate::Transform(entity, handle, place, ray) => {
             let Ok((_, gizmo, ..)) = gizmos.get(entity) else {
@@ -2821,6 +2936,128 @@ mod tests {
             moved.translation,
             "and applied as reported"
         );
+    }
+
+    /// A finger takes a handle, drags it and lets it go as the left button
+    /// does, though it moves no button and no cursor: it is followed through
+    /// the pointer `bevy_picking` keeps for it. A second finger landing
+    /// mid-drag neither ends nor takes over the drag. A finger that lands
+    /// while another is already down — turning the view — takes nothing.
+    #[test]
+    fn a_finger_takes_drags_and_lets_go_of_a_handle() {
+        use bevy::picking::pointer::{PointerAction, PointerInput, PointerLocation, PointerMap};
+
+        let (mut app, window, gizmo) = driving(|world, target, camera| {
+            let mut gizmo = TransformGizmo::new(target, camera);
+            gizmo.only = Some(TransformMode::Translate);
+            transform_gizmo_entity(world, gizmo)
+        });
+        app.init_resource::<PointerMap>()
+            .add_message::<PointerInput>()
+            .add_systems(PreUpdate, PointerInput::receive);
+        let point_at = |app: &mut App, at: Option<Vec2>| {
+            let mut cursor = app.world_mut().get_mut::<Window>(window).unwrap();
+            cursor.set_cursor_position(at);
+            app.update();
+        };
+        let spot = (0..200)
+            .map(|x| Vec2::new(200.0 + x as f32, 200.0))
+            .find(|&at| {
+                point_at(&mut app, Some(at));
+                app.world().resource::<GizmoPointer>().hovered.is_some()
+            })
+            .expect("a handle on the row through the target");
+        // A touch screen has no cursor.
+        point_at(&mut app, None);
+        assert_eq!(app.world().resource::<GizmoPointer>().hovered, None);
+
+        let location = |at: Vec2| Location {
+            target: bevy::camera::NormalizedRenderTarget::Window(
+                bevy::window::WindowRef::Entity(window)
+                    .normalize(None)
+                    .unwrap(),
+            ),
+            position: at,
+        };
+        let act = |app: &mut App, finger: u64, at: Vec2, action: PointerAction| {
+            app.world_mut().write_message(PointerInput::new(
+                PointerId::Touch(finger),
+                location(at),
+                action,
+            ));
+        };
+        let land = |app: &mut App, finger: u64, at: Vec2| {
+            app.world_mut()
+                .spawn((PointerId::Touch(finger), PointerLocation::new(location(at))));
+            act(
+                app,
+                finger,
+                at,
+                PointerAction::Press(PointerButton::Primary),
+            );
+            // As the press reaching the window notes it.
+            app.world_mut().resource_mut::<PressedScene>().0 = true;
+            app.update();
+        };
+        let slide = |app: &mut App, finger: u64, at: Vec2| {
+            act(app, finger, at, PointerAction::Move { delta: Vec2::ZERO });
+            app.update();
+        };
+        let lift = |app: &mut App, finger: u64, at: Vec2| {
+            act(
+                app,
+                finger,
+                at,
+                PointerAction::Release(PointerButton::Primary),
+            );
+            app.update();
+        };
+        let dragging = |app: &App| app.world().resource::<GizmoPointer>().dragging;
+        let phases = |app: &App| app.world().resource::<Phases>().0.clone();
+        let target = app.world().get::<TransformGizmo>(gizmo).unwrap().target;
+        let at_target = |app: &App| app.world().get::<Transform>(target).unwrap().translation;
+
+        land(&mut app, 1, spot);
+        assert_eq!(dragging(&app).map(|(entity, _)| entity), Some(gizmo));
+        assert_eq!(phases(&app), [DragPhase::Start]);
+        slide(&mut app, 1, spot + Vec2::new(12.0, -8.0));
+        assert_eq!(phases(&app), [DragPhase::Start, DragPhase::Move]);
+        let moved = at_target(&app);
+        assert_ne!(moved, Vec3::ZERO, "the finger carried the target");
+
+        land(&mut app, 2, spot - Vec2::new(60.0, 0.0));
+        slide(&mut app, 2, spot - Vec2::new(90.0, 0.0));
+        assert_eq!(dragging(&app).map(|(entity, _)| entity), Some(gizmo));
+        assert_eq!(
+            at_target(&app),
+            moved,
+            "a second finger neither moves nor ends the drag"
+        );
+        lift(&mut app, 2, spot - Vec2::new(90.0, 0.0));
+        assert!(dragging(&app).is_some(), "nor does its lifting");
+
+        lift(&mut app, 1, spot + Vec2::new(12.0, -8.0));
+        assert_eq!(dragging(&app), None);
+        assert_eq!(
+            phases(&app),
+            [DragPhase::Start, DragPhase::Move, DragPhase::End]
+        );
+        assert!(!app.world().resource::<GizmoPointer>().owns_button());
+
+        land(&mut app, 3, Vec2::new(20.0, 20.0));
+        slide(&mut app, 3, spot);
+        assert_eq!(
+            app.world().resource::<GizmoPointer>().hovered,
+            None,
+            "a finger already down, turning the view, passes over a handle"
+        );
+        land(&mut app, 4, spot);
+        assert_eq!(
+            dragging(&app),
+            None,
+            "a finger landing beside one already down takes nothing"
+        );
+        assert_eq!(phases(&app).len(), 3);
     }
 
     #[test]
