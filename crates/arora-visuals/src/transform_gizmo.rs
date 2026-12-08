@@ -209,6 +209,19 @@ pub struct TransformGizmo {
     /// the same way while they coincide.
     /// `None` turns each ring about its axis.
     pub ring_axes: Option<[Dir3; 3]>,
+    /// The frame the arrows, squares and balls stand in, where it is not the
+    /// gizmo's [`space`](Self::space): a turn in the world, whose X, Y and Z
+    /// are what the gizmo calls by those names ([`axes`](Self::axes)). The
+    /// rings keep to `space` and [`ring_axes`](Self::ring_axes), and the
+    /// offset's rotation does not turn it.
+    ///
+    /// A host editing a value held in a frame of its own — a goal kept in a
+    /// robot's base frame, say — gives that frame's turn, so each arrow moves
+    /// the value along one of its own axes and a drag's reading is that
+    /// axis's change. The frame may move as the host's does, so a host may
+    /// write this every frame; a drag in hand keeps the axes it began with.
+    /// `None` stands them in `space`.
+    pub axes_frame: Option<Quat>,
     /// Write each drag onto the target. Without it the gizmo only reports.
     pub apply: bool,
     /// While a handle is held, show the dashed line along each axis it
@@ -286,6 +299,7 @@ impl TransformGizmo {
             colours: AXIS_COLOURS,
             ring_colours: None,
             ring_axes: None,
+            axes_frame: None,
             apply: true,
             guides: true,
             key: String::new(),
@@ -1170,17 +1184,21 @@ fn placement(
 ) -> Option<Placement> {
     let (_, turned, position) = target.to_scale_rotation_translation();
     let labels = gizmo.labels();
-    let axes = match gizmo.space {
+    let spaced = match gizmo.space {
         GizmoSpace::World => gizmo.offset.rotation * labels,
         GizmoSpace::Local => turned * gizmo.offset.rotation * labels,
+    };
+    let axes = match gizmo.axes_frame {
+        Some(frame) => frame * labels,
+        None => spaced,
     };
     // In the target's own frame, but not its scale: an offset is a distance
     // in the world, not a share of the target's size.
     let origin = position + turned * gizmo.offset.translation;
     let unit = unit_size(gizmo.size, camera, origin)?;
     let rings = std::array::from_fn(|index| match gizmo.ring_axes {
-        Some(rings) => axes * rings[index].as_vec3(),
-        None => axes * axis_vector(index),
+        Some(rings) => spaced * rings[index].as_vec3(),
+        None => spaced * axis_vector(index),
     });
     Some(Placement {
         origin,
@@ -3663,6 +3681,102 @@ mod tests {
                 Moved::Stretch(Vec3::new(1.5, 1.0, 1.0))
             ),
             vec![(Some(0), 1.5, ReadingUnit::Factor)]
+        );
+    }
+
+    /// Arrows, squares and balls stand in the frame a host gives, whatever
+    /// the gizmo's space and offset, while the rings keep to the space.
+    #[test]
+    fn the_moving_handles_stand_in_a_frame_of_their_own() {
+        let camera = (
+            &Camera::default(),
+            &GlobalTransform::from(Transform::from_xyz(0.0, -3.0, 0.0)),
+        );
+        let turned = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let target = GlobalTransform::from(Transform::from_rotation(turned));
+        let frame = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let mut gizmo = TransformGizmo::new(Entity::PLACEHOLDER, Entity::PLACEHOLDER);
+        gizmo.space = GizmoSpace::Local;
+        gizmo.offset.rotation = Quat::from_rotation_x(0.3);
+        gizmo.axes_frame = Some(frame);
+        let place = placement(&gizmo, Vec3::ONE, &target, camera).unwrap();
+        let close = |a: Vec3, b: Vec3| a.abs_diff_eq(b, 1e-5);
+        assert!(close(place.reach(GizmoHandle::Arrow(0)), Vec3::Y));
+        assert!(close(place.reach(GizmoHandle::Ball(1)), Vec3::NEG_X));
+        assert!(close(place.reach(GizmoHandle::Plane(2)), Vec3::Z));
+        let spaced = turned * gizmo.offset.rotation;
+        assert!(close(place.reach(GizmoHandle::Ring(0)), spaced * Vec3::X));
+        assert!(close(place.reach(GizmoHandle::Ring(2)), spaced * Vec3::Z));
+
+        // Labelled for a Z-up world, the frame's own X, Y and Z by those
+        // names.
+        gizmo.axes = TransformGizmo::Z_UP;
+        let place = placement(&gizmo, Vec3::ONE, &target, camera).unwrap();
+        assert!(close(place.reach(GizmoHandle::Arrow(2)), frame * Vec3::Y));
+        assert!(close(
+            place.reach(GizmoHandle::Arrow(1)),
+            frame * Vec3::NEG_Z
+        ));
+    }
+
+    /// An arrow standing in a frame of its own is taken and dragged along
+    /// that frame's axis: the target moves along it, and the drag reads the
+    /// distance along it.
+    #[test]
+    fn an_arrow_in_a_frame_of_its_own_moves_along_it() {
+        let frame = Quat::from_rotation_y(-std::f32::consts::FRAC_PI_4);
+        let along = frame * Vec3::X;
+        let (mut app, window, gizmo) = driving(|world, target, camera| {
+            let mut gizmo = TransformGizmo::new(target, camera);
+            gizmo.only = Some(TransformMode::Translate);
+            gizmo.axes_frame = Some(frame);
+            transform_gizmo_entity(world, gizmo)
+        });
+        let (target, camera) = {
+            let gizmo = app.world().get::<TransformGizmo>(gizmo).unwrap();
+            (gizmo.target, gizmo.camera)
+        };
+        let on_screen = |app: &App, at: Vec3| {
+            app.world()
+                .get::<Camera>(camera)
+                .unwrap()
+                .world_to_viewport(app.world().get::<GlobalTransform>(camera).unwrap(), at)
+                .unwrap()
+        };
+        let GizmoSize::World(size) = GIZMO_SIZE else {
+            panic!("sized in the world");
+        };
+        let point_at = |app: &mut App, at: Vec2| {
+            let mut cursor = app.world_mut().get_mut::<Window>(window).unwrap();
+            cursor.set_cursor_position(Some(at));
+            app.update();
+        };
+        let grip = on_screen(&app, along * size * 0.6);
+        point_at(&mut app, grip);
+        assert_eq!(
+            app.world().resource::<GizmoPointer>().hovered,
+            Some((gizmo, GizmoHandle::Arrow(0)))
+        );
+        app.world_mut().resource_mut::<PressedScene>().0 = true;
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+        let further = on_screen(&app, along * size * 1.4);
+        point_at(&mut app, further);
+        let moved = app.world().get::<Transform>(target).unwrap().translation;
+        assert!(
+            moved.length() > size * 0.5 && moved.normalize().abs_diff_eq(along, 1e-3),
+            "moved {moved} along {along}"
+        );
+        let reading = app.world().resource::<GizmoPointer>().readings[0];
+        assert_eq!(reading.axis, Some(0));
+        assert!(
+            (reading.amount - moved.length()).abs() < 1e-4,
+            "{reading:?}"
         );
     }
 

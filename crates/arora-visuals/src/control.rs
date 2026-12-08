@@ -343,6 +343,9 @@ pub enum Mode {
 }
 
 /// A control to add.
+// Parsed once per add and moved a few times, so a transform control's many
+// optional fields are not worth boxing to shrink a joint control's.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Control {
@@ -383,6 +386,12 @@ pub enum Control {
         /// Each ring about its axis when absent.
         #[serde(default, rename = "ringAxes")]
         ring_axes: Option<[[f32; 3]; 3]>,
+        /// The frame the arrows, squares and balls stand in, where it is not
+        /// `local`'s ([`TransformGizmo::axes_frame`]): its turn as
+        /// `[x, y, z, w]` in the driver's frame, as a pose's rotation is.
+        /// In the world's or, if `local`, the target's own when absent.
+        #[serde(default, rename = "axesFrame")]
+        axes_frame: Option<[f32; 4]>,
         /// Its size; its view's when absent ([`ControlSize`]).
         #[serde(default)]
         size: Option<GizmoSize>,
@@ -430,8 +439,9 @@ pub enum ControlCommand {
     },
     /// Changes how a control looks or works, in place: a joint control's
     /// `color`, a transform control's `colors`, its rings' `ringColors` and
-    /// `ringAxes`, whether it is `local` and whether it `faceViewer`s, and
-    /// for either its `size`, its `opacity` and whether it is `interactive`. What is
+    /// `ringAxes`, the frame its arrows stand in (`axesFrame`), whether it
+    /// is `local` and whether it `faceViewer`s, and for either its `size`,
+    /// its `opacity` and whether it is `interactive`. What is
     /// absent stays as it is, and what the control's kind does not take is
     /// ignored, so one command can recolour controls of both kinds.
     ///
@@ -460,6 +470,13 @@ pub enum ControlCommand {
         /// axes again, send `[[1, 0, 0], [0, 1, 0], [0, 0, 1]]`.
         #[serde(default, rename = "ringAxes")]
         ring_axes: Option<[[f32; 3]; 3]>,
+        /// The frame the arrows, squares and balls stand in from now on
+        /// ([`TransformGizmo::axes_frame`]), as an add takes it, or `null`
+        /// to stand them as `local` says again. Cheap enough to send every
+        /// frame it moves, as `ringAxes` is, and like them best sent only
+        /// when it changes.
+        #[serde(default, rename = "axesFrame", deserialize_with = "present")]
+        axes_frame: Option<Option<[f32; 4]>>,
         #[serde(default)]
         local: Option<bool>,
         #[serde(default)]
@@ -487,6 +504,28 @@ pub enum ControlCommand {
         #[serde(default)]
         strength: Option<f32>,
     },
+}
+
+/// A field that may be absent, `null` or a value, told apart: absent is
+/// `None`, `null` is `Some(None)`. Serde's `default` gives the absent case.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// The turn a driver gives as `[x, y, z, w]` in its frame, in the world; none
+/// for one that is not a turn.
+fn frame_turn(raw: &[f32; 4], frame: &DriverFrame) -> Option<Quat> {
+    let turn = Quat::from_array(*raw);
+    if !turn.is_finite() || turn.length() < 1e-3 {
+        log::warn!("{raw:?} is not a turn; the arrows keep their frame");
+        return None;
+    }
+    let c = frame.0;
+    Some(c.inverse() * turn.normalize() * c)
 }
 
 /// How strongly a highlight command draws its control or handle: the
@@ -1629,6 +1668,7 @@ fn carry_out(
                         colors,
                         ring_colors,
                         ring_axes,
+                        axes_frame,
                         size,
                         face_viewer,
                     } => {
@@ -1658,6 +1698,9 @@ fn carry_out(
                                 colours: colors.as_ref().and_then(colours).unwrap_or(base.colours),
                                 ring_colours: ring_colors.as_ref().and_then(colours),
                                 ring_axes: ring_axes.as_ref().and_then(directions),
+                                axes_frame: axes_frame
+                                    .as_ref()
+                                    .and_then(|raw| frame_turn(raw, &frame)),
                                 modes,
                                 space: if local {
                                     GizmoSpace::Local
@@ -1797,6 +1840,7 @@ fn carry_out(
                 colors,
                 ring_colors,
                 ring_axes,
+                axes_frame,
                 local,
                 opacity,
                 interactive,
@@ -1827,6 +1871,7 @@ fn carry_out(
                                 colors,
                                 ring_colors,
                                 ring_axes,
+                                axes_frame,
                                 local,
                                 opacity,
                                 interactive,
@@ -1891,6 +1936,23 @@ fn carry_out(
                             gizmo.ring_axes = Some(rings);
                         }
                     }
+                    // Written only when it differs, as the rings' axes are.
+                    // A frame that is not a turn leaves the one in place.
+                    let turned = match &axes_frame {
+                        Some(Some(raw)) => controls
+                            .0
+                            .get(&key)
+                            .map(|placed| DriverFrame::of(placed.camera, &frames, &app_frame))
+                            .and_then(|driver| frame_turn(raw, &driver))
+                            .map(Some),
+                        Some(None) => Some(None),
+                        None => None,
+                    };
+                    if let Some(turned) = turned {
+                        if gizmo.axes_frame != turned {
+                            gizmo.axes_frame = turned;
+                        }
+                    }
                     if let Some(local) = local {
                         gizmo.space = if local {
                             GizmoSpace::Local
@@ -1905,6 +1967,7 @@ fn carry_out(
                         && colors.is_none()
                         && ring_colors.is_none()
                         && ring_axes.is_none()
+                        && axes_frame.is_none()
                         && local.is_none()
                         && face_viewer.is_none()
                         && !common
@@ -1925,6 +1988,7 @@ fn carry_out(
                         && (colors.is_some()
                             || ring_colors.is_some()
                             || ring_axes.is_some()
+                            || axes_frame.is_some()
                             || local.is_some()
                             || face_viewer.is_some())
                         && !common
@@ -2720,6 +2784,7 @@ mod tests {
                     face_viewer: false,
                     ring_colors: None,
                     ring_axes: None,
+                    axes_frame: None,
                 },
             ),
         );
@@ -2825,6 +2890,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         }
     }
 
@@ -2894,6 +2960,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         send(&mut app, add("viewed", whole(None)));
         send(&mut app, add("own", whole(Some(GizmoSize::World(1.0)))));
@@ -2923,6 +2990,7 @@ mod tests {
                 face_viewer: None,
                 ring_colors: None,
                 ring_axes: None,
+                axes_frame: None,
             },
         );
         assert_eq!(size_of(&app, "viewed"), GizmoSize::Pixels(40.0));
@@ -2989,6 +3057,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         }
     }
 
@@ -3214,6 +3283,7 @@ mod tests {
             face_viewer,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         send(&mut app, configure(Some(true)));
         assert!(facing(&app));
@@ -3265,6 +3335,7 @@ mod tests {
                 colors: None,
                 ring_colors: Some([hex("#00ff00"), hex("#0000ff"), hex("#ff0000")]),
                 ring_axes: None,
+                axes_frame: None,
                 local: None,
                 opacity: None,
                 interactive: None,
@@ -3345,6 +3416,99 @@ mod tests {
         assert_eq!(changed(&app), before, "the same axes again change nothing");
     }
 
+    /// A transform control's arrows stand in the frame it is added with, and
+    /// in the one it is configured with, as the driver writes them: a frame
+    /// turned a quarter about the driver's Z lays the driver's X arrow along
+    /// its Y. A configure without one keeps it, one that is not a turn
+    /// changes nothing, `null` stands the arrows back in the control's space,
+    /// and the same frame sent again leaves the gizmo unchanged.
+    #[test]
+    fn a_transform_control_s_arrows_stand_in_a_frame_of_their_own() {
+        let (mut app, body) = scene();
+        // A driver's frame that is not the world's, so the frame is turned
+        // into the world rather than taken as written.
+        app.insert_resource(DefaultDriverFrame(DriverFrame::y_up()));
+        robot(&mut app, body);
+        let read =
+            |json: serde_json::Value| -> ControlCommand { serde_json::from_value(json).unwrap() };
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        send(
+            &mut app,
+            read(serde_json::json!({
+                "op": "add",
+                "key": "goal",
+                "control": {
+                    "kind": "transform",
+                    "target": { "kind": "goal", "pose": { "position": [0, 0, 1] } },
+                    "axesFrame": [0, 0, half, half],
+                },
+            })),
+        );
+        let gizmo = only::<TransformGizmo>(&mut app).expect("a transform control");
+        let gizmo_of = |app: &App| app.world().get::<TransformGizmo>(gizmo).unwrap().clone();
+        let x_arrow = |app: &App| {
+            let gizmo = gizmo_of(app);
+            gizmo
+                .axes_frame
+                .map(|frame| frame * gizmo.axes[0].as_vec3())
+        };
+        let driver_y = gizmo_of(&app).axes[1].as_vec3();
+        assert!(x_arrow(&app).unwrap().abs_diff_eq(driver_y, 1e-5));
+
+        let configure = |frame: Option<serde_json::Value>| {
+            let mut json = serde_json::json!({ "op": "configure", "key": "goal", "local": true });
+            if let Some(frame) = frame {
+                json["axesFrame"] = frame;
+            }
+            read(json)
+        };
+        send(&mut app, configure(None));
+        assert!(
+            x_arrow(&app).unwrap().abs_diff_eq(driver_y, 1e-5),
+            "a configure without a frame keeps it"
+        );
+        send(
+            &mut app,
+            configure(Some(serde_json::json!([0, 0, -half, half]))),
+        );
+        assert!(x_arrow(&app).unwrap().abs_diff_eq(-driver_y, 1e-5));
+        send(&mut app, configure(Some(serde_json::json!([0, 0, 0, 0]))));
+        assert!(
+            x_arrow(&app).unwrap().abs_diff_eq(-driver_y, 1e-5),
+            "no turn changes nothing"
+        );
+
+        let changed = |app: &App| {
+            app.world()
+                .entity(gizmo)
+                .get_change_ticks::<TransformGizmo>()
+                .unwrap()
+                .changed
+        };
+        send(
+            &mut app,
+            read(serde_json::json!({
+                "op": "configure", "key": "goal", "axesFrame": [0, 0, -half, half]
+            })),
+        );
+        let before = changed(&app);
+        send(
+            &mut app,
+            read(serde_json::json!({
+                "op": "configure", "key": "goal", "axesFrame": [0, 0, -half, half]
+            })),
+        );
+        assert_eq!(
+            changed(&app),
+            before,
+            "the same frame again changes nothing"
+        );
+
+        send(&mut app, configure(Some(serde_json::Value::Null)));
+        assert_eq!(gizmo_of(&app).axes_frame, None, "null stands them in space");
+        assert_eq!(gizmo_of(&app).space, GizmoSpace::Local);
+    }
+
     /// A control takes the host's colours when added, and changes them, and
     /// a transform control its axes, when configured; a bad colour changes
     /// nothing.
@@ -3375,6 +3539,7 @@ mod tests {
                 face_viewer: None,
                 ring_colors: None,
                 ring_axes: None,
+                axes_frame: None,
             },
         );
         let configured = app.world().get::<TransformGizmo>(gizmo).unwrap();
@@ -3396,6 +3561,7 @@ mod tests {
                 face_viewer: None,
                 ring_colors: None,
                 ring_axes: None,
+                axes_frame: None,
             },
         );
         assert_eq!(
@@ -3522,6 +3688,7 @@ mod tests {
                     face_viewer: None,
                     ring_colors: None,
                     ring_axes: None,
+                    axes_frame: None,
                 },
             ],
         );
@@ -3564,6 +3731,7 @@ mod tests {
                 face_viewer: None,
                 ring_colors: None,
                 ring_axes: None,
+                axes_frame: None,
             },
         );
         send(
@@ -3619,6 +3787,7 @@ mod tests {
             face_viewer: None,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         }
     }
 
@@ -4072,6 +4241,7 @@ mod tests {
                     face_viewer: false,
                     ring_colors: None,
                     ring_axes: None,
+                    axes_frame: None,
                 },
             ),
         );
@@ -4169,6 +4339,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         send(&mut app, add("head", on("head")));
         send(&mut app, add("none", on("no such element")));
@@ -4205,6 +4376,7 @@ mod tests {
                     face_viewer: false,
                     ring_colors: None,
                     ring_axes: None,
+                    axes_frame: None,
                 },
             ),
         );
@@ -4277,6 +4449,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         let pose = Pose {
             position: [1.0, 2.0, 3.0],
@@ -4369,6 +4542,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         let element = |id: &str| Target::Element {
             instance: "face".into(),
@@ -4512,6 +4686,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         send(&mut app, add("k", whole("face")));
         let old = only::<TransformGizmo>(&mut app).expect("on the face");
@@ -4569,6 +4744,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         let to = Pose {
             position: [5.0, 0.0, 0.0],
@@ -5126,6 +5302,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         queue(
             &mut app,
@@ -5419,6 +5596,7 @@ mod tests {
             face_viewer: false,
             ring_colors: None,
             ring_axes: None,
+            axes_frame: None,
         };
         let mut app = bare();
         app.world_mut().spawn(ControlCamera);
@@ -5492,6 +5670,7 @@ mod tests {
                     face_viewer: false,
                     ring_colors: None,
                     ring_axes: None,
+                    axes_frame: None,
                 },
             ),
         );
