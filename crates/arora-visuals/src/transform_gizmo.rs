@@ -3035,6 +3035,17 @@ mod tests {
         );
         lift(&mut app, 2, spot - Vec2::new(90.0, 0.0));
         assert!(dragging(&app).is_some(), "nor does its lifting");
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        slide(&mut app, 1, spot + Vec2::new(12.0, -8.0));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release_all();
+        assert!(
+            dragging(&app).is_some(),
+            "nor does a mouse button: the drag is the finger's"
+        );
 
         lift(&mut app, 1, spot + Vec2::new(12.0, -8.0));
         assert_eq!(dragging(&app), None);

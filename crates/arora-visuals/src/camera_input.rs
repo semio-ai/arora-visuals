@@ -1214,6 +1214,11 @@ mod tests {
             "spread by half again, a third closer: {}",
             touch.distance()
         );
+        let controller = touch.world.get::<PanOrbitCamera>(touch.camera).unwrap();
+        assert!(
+            (controller.anchor_view_space().unwrap().z + f64::from(touch.distance())).abs() < 1e-3,
+            "the pan in hand carries the target where it now stands"
+        );
         touch.slide(1, Vec2::new(80.0, 215.0));
         touch.slide(2, Vec2::new(380.0, 215.0));
         assert_eq!(touch.frame(), Some(("pan", Vec2::new(20.0, 10.0))));
