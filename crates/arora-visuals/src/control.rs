@@ -21,7 +21,7 @@
 //! abandoned instead — by the host ([`GizmoDrags::cancel_drag`]), or by the
 //! control being removed, replaced, hidden or made not `interactive` while
 //! the button is down. Hidden counts however the gizmo comes not to show:
-//! by its driver or a ghosting, or by anything above it in the hierarchy,
+//! by its driver, or by anything above it in the hierarchy,
 //! such as a host hiding the instance the gizmo sits under; the drag is
 //! cancelled in the frame after the one it is hidden in. Nothing follows
 //! the closing event. Every event of a drag carries the same `gesture`, a
@@ -152,8 +152,8 @@
 //! - **A pose that is not one moves nothing**: a pose set with a value that
 //!   is not a number or a zero rotation is refused, as is one for a target
 //!   with no transform to set.
-//! - **A control that does not show takes no input.** Hidden by its driver
-//!   or by a ghosting, its gizmo takes no press from the frame after the one
+//! - **A control that does not show takes no input.** Hidden by its driver,
+//!   its gizmo takes no press from the frame after the one
 //!   it is hidden in, and a drag in hand is cancelled, as one is when the
 //!   control is made not `interactive`. A press in the frame it is hidden in can
 //!   still be reported: a press with another button than the primary is
@@ -201,7 +201,6 @@ use bevy::prelude::*;
 use bevy::window::RequestRedraw;
 use serde::{Deserialize, Serialize};
 
-use crate::ghost::Ghost;
 use crate::instance::{EntityInstance, InstanceIndex, InstanceSystems};
 use crate::joint_gizmo::{JointDrag, JointGizmo};
 use crate::transform_gizmo::{
@@ -664,9 +663,9 @@ impl ControlCommands {
     }
 }
 
-/// On a control the driver has hidden. A view also hides controls on its own
-/// account (on a ghosted instance, say), and shows a control again only when
-/// neither wants it hidden.
+/// On a control the driver has hidden. A control shows exactly when its
+/// driver has not hidden it: nothing else about its instance — its being
+/// ghosted included — hides it.
 #[derive(Component)]
 pub struct HiddenByDriver;
 
@@ -884,8 +883,8 @@ struct Placed {
     made_at: Option<GizmoSize>,
     /// The fade toward `opacity` under way, if one is.
     fade: Option<Fade>,
-    /// Whether its gizmo shows: drawn, and hidden neither by the host nor by
-    /// its instance's being ghosted. While it does not, an opacity asked for
+    /// Whether its gizmo shows: drawn, and not hidden by the host. While it
+    /// does not, an opacity asked for
     /// is taken at once rather than faded to, so a control added dimmed, or
     /// dimmed while hidden, never shows at full strength on its way there.
     shown: bool,
@@ -1053,11 +1052,11 @@ impl Plugin for ControlsPlugin {
                     // frame is drawn at its size in it.
                     size_controls
                         .after(ControlSystems::Commands)
-                        .before(hide_ghosted),
+                        .before(show_as_driven),
                     // After the commands, so a control added this frame is
                     // hidden in it, and before the fade reads whether a
                     // control shows.
-                    hide_ghosted
+                    show_as_driven
                         .after(ControlSystems::Commands)
                         .before(ControlSystems::Fade),
                     // After whatever hides a control this frame, and before
@@ -1184,7 +1183,7 @@ fn run_passes(world: &mut World) {
 
 /// Makes each control's gizmo take the pointer only while its driver wants
 /// it to and it shows. A gizmo's hit test reads last frame's visibility, so a
-/// control hidden — by its driver or by a ghosting — would go on taking
+/// control its driver hid would go on taking
 /// presses, and a drag in hand would go on reporting until released. Not
 /// interactive, it takes neither from the next frame on, and a drag in hand
 /// ends; the driver's own setting is kept on the control, and comes back
@@ -1263,7 +1262,7 @@ fn fade(
     let mut fading = false;
     for placed in controls.0.values_mut() {
         // Drawn after this, in the frame's own `PostUpdate`, unless hidden:
-        // whatever hides a control, the host or a ghosting, does it here.
+        // the host's hiding a control is done here.
         placed.shown = visibility
             .get(placed.gizmo)
             .is_ok_and(|visibility| *visibility != Visibility::Hidden);
@@ -1297,40 +1296,20 @@ fn fade(
     }
 }
 
-/// A control's gizmo of either kind, with whether it shows and whether its
-/// driver hid it.
-type Showing = (
-    Option<&'static JointGizmo>,
-    Option<&'static TransformGizmo>,
-    &'static mut Visibility,
-    Has<HiddenByDriver>,
-);
+/// A control's gizmo, with whether it shows and whether its driver hid it.
+type Showing = (&'static mut Visibility, Has<HiddenByDriver>);
 
-/// Hides the controls on a ghosted instance: a ghost shows where an instance
-/// is, not something to take hold of. A control shows only when neither the
-/// ghosting nor the driver hides it. Only the controls placed here are
-/// touched; a gizmo a host spawned for itself keeps whatever it was given.
-fn hide_ghosted(
-    controls: Res<Controls>,
-    mut gizmos: Query<Showing>,
-    ghosts: Query<(), With<Ghost>>,
-    parents: Query<&ChildOf>,
-) {
+/// Shows each control its driver has not hidden, and hides each it has.
+/// Nothing else hides one: the ghost look and whether a control shows are
+/// separate choices, both the driver's, so a ghosted instance's controls show
+/// as any other's. Only the controls placed here are touched; a gizmo a host
+/// spawned for itself keeps whatever it was given.
+fn show_as_driven(controls: Res<Controls>, mut gizmos: Query<Showing>) {
     for placed in controls.0.values() {
-        let Ok((joint, transform, mut visibility, hidden_by_driver)) = gizmos.get_mut(placed.gizmo)
-        else {
+        let Ok((mut visibility, hidden_by_driver)) = gizmos.get_mut(placed.gizmo) else {
             continue;
         };
-        let Some(target) = joint
-            .map(|gizmo| gizmo.target)
-            .or(transform.map(|gizmo| gizmo.target))
-        else {
-            continue;
-        };
-        let ghosted = std::iter::once(target)
-            .chain(parents.iter_ancestors(target))
-            .any(|entity| ghosts.contains(entity));
-        let wanted = if ghosted || hidden_by_driver {
+        let wanted = if hidden_by_driver {
             Visibility::Hidden
         } else {
             Visibility::Inherited
@@ -4036,37 +4015,51 @@ mod tests {
         assert_eq!(opacity, 0.25);
     }
 
-    /// A control added to a ghosted instance is hidden from its first frame,
-    /// so an opacity sent the frame after takes hold at once; a gizmo a host
+    /// A ghosted instance's controls show and take the pointer as any
+    /// other's, added on the ghost or ghosted after: the ghost look and
+    /// whether a control shows are the driver's separate choices. Hidden by
+    /// its driver, a ghost's control hides as any other does; a gizmo a host
     /// spawned for itself is left as it is.
     #[test]
-    fn a_control_added_on_a_ghost_is_hidden_and_takes_an_opacity_at_once() {
+    fn a_ghost_s_controls_show_until_their_driver_hides_them() {
+        use crate::ghost::Ghost;
+
         let (mut app, body) = scene();
         robot(&mut app, body);
         app.world_mut().entity_mut(body).insert(Ghost);
+        send(&mut app, add(TILT, joint_on(ROBOT)));
+        let joint = only::<JointGizmo>(&mut app).unwrap();
+        let goal = add_goal(&mut app, "goal", None);
         let camera = camera(app.world_mut());
         let own = app
             .world_mut()
-            .spawn((TransformGizmo::new(body, camera), Visibility::Visible))
+            .spawn((TransformGizmo::new(body, camera), Visibility::Hidden))
             .id();
-        send(&mut app, add(TILT, joint_on(ROBOT)));
-        let joint = only::<JointGizmo>(&mut app).unwrap();
-        assert_eq!(
-            app.world().get::<Visibility>(joint),
-            Some(&Visibility::Hidden),
-            "hidden in the frame it is added"
-        );
-        send(&mut app, configure(TILT, Some(0.25), None));
-        assert_eq!(app.world().get::<JointGizmo>(joint).unwrap().opacity, 0.25);
+        let goal_target = app.world().get::<TransformGizmo>(goal).unwrap().target;
+        app.world_mut().entity_mut(goal_target).insert(Ghost);
+        app.update();
+        for gizmo in [joint, goal] {
+            assert_eq!(
+                app.world().get::<Visibility>(gizmo),
+                Some(&Visibility::Inherited),
+                "a ghost's control shows"
+            );
+        }
+        assert!(app.world().get::<JointGizmo>(joint).unwrap().interactive);
+        assert!(app.world().get::<TransformGizmo>(goal).unwrap().interactive);
         assert_eq!(
             app.world().get::<Visibility>(own),
-            Some(&Visibility::Visible),
+            Some(&Visibility::Hidden),
             "the host's own gizmo is the host's"
         );
 
-        // And shown again once the ghosting goes.
-        app.world_mut().entity_mut(body).remove::<Ghost>();
-        app.update();
+        send(&mut app, show(TILT, false));
+        assert_eq!(
+            app.world().get::<Visibility>(joint),
+            Some(&Visibility::Hidden),
+            "its driver hides it"
+        );
+        send(&mut app, show(TILT, true));
         assert_eq!(
             app.world().get::<Visibility>(joint),
             Some(&Visibility::Inherited)
@@ -4156,21 +4149,6 @@ mod tests {
             ],
         );
         app.update();
-        let opacity = app.world().get::<TransformGizmo>(gizmo).unwrap().opacity;
-        assert_eq!(opacity, 0.25);
-    }
-
-    /// Hidden by anything but the host, as a ghosted target's controls are, a
-    /// control takes an opacity at once as well.
-    #[test]
-    fn a_control_hidden_by_a_ghosting_takes_an_opacity_at_once() {
-        let (mut app, body) = scene();
-        robot(&mut app, body);
-        let gizmo = add_goal(&mut app, "goal", None);
-        let goal = app.world().get::<TransformGizmo>(gizmo).unwrap().target;
-        app.world_mut().entity_mut(goal).insert(Ghost);
-        app.update();
-        send(&mut app, configure("goal", Some(0.25), None));
         let opacity = app.world().get::<TransformGizmo>(gizmo).unwrap().opacity;
         assert_eq!(opacity, 0.25);
     }
@@ -5240,10 +5218,9 @@ mod tests {
         assert!(only::<TransformGizmo>(&mut app).is_some(), "the later add");
     }
 
-    /// A control hidden, by its driver or by a ghosting, is not interactive
-    /// by the end of the frame it is hidden in, so it takes no press after
-    /// it and a drag in hand ends. Shown again, it takes what its driver last
-    /// asked for.
+    /// A control its driver hides is not interactive by the end of the frame
+    /// it is hidden in, so it takes no press after it and a drag in hand
+    /// ends. Shown again, it takes what its driver last asked for.
     #[test]
     fn a_hidden_control_takes_no_input_and_keeps_what_its_driver_asked() {
         let (mut app, body) = scene();
@@ -5266,14 +5243,6 @@ mod tests {
         send(&mut app, show("goal", true));
         assert!(!interactive(&app), "inert as its driver last asked");
         send(&mut app, configure("goal", None, Some(true)));
-        assert!(interactive(&app));
-
-        let target = app.world().get::<TransformGizmo>(gizmo).unwrap().target;
-        app.world_mut().entity_mut(target).insert(Ghost);
-        app.update();
-        assert!(!interactive(&app), "a ghost's control takes nothing");
-        app.world_mut().entity_mut(target).remove::<Ghost>();
-        app.update();
         assert!(interactive(&app));
     }
 
